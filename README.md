@@ -1,24 +1,20 @@
 # Mini Clinical Data Platform
 
-A quarantine-first clinical ETL pipeline, de-identification engine, and aggregate-only Query API built for **Dumroo Hackathon 2026 — Problem 3 (Healthcare)**.
+Clinical ETL pipeline, de-identification layer, and aggregate-only query API built for Dumroo Hackathon 2026 (Problem 3: Healthcare).
 
-Processes any folder matching the four-CSV layout (`patients.csv`, `conditions.csv`, `medications.csv`, `observations.csv`) into a clean, de-identified DuckDB store that researchers can query only in aggregate by **diagnosis, medication, or lab value**—with zero hardcoded patient IDs, answers, or secrets.
+Point it at any folder containing `patients.csv`, `conditions.csv`, `medications.csv`, and `observations.csv`. It builds a cleaned, de-identified DuckDB database that can only be queried in aggregate by diagnosis, medication, or lab value, with no hardcoded patient IDs, answers, or keys.
 
-> **Note:** Raw clinical CSV data and generated `.duckdb` files are excluded from this repository via `.gitignore`. Download the MITRE Coherent CSV dataset separately and pass its folder path to `--data-dir`.
+Raw CSV files and generated `.duckdb` files are ignored by git. Download the MITRE Coherent CSV dataset separately and pass its folder path to `--data-dir`.
 
----
-
-## Quick Start (One Command)
-
-### 1. Setup
+## Quick start
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate        # On Windows: .venv\Scripts\activate
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 2. Run Pipeline, Research Question & Synthetic Break-Tests
+Run the pipeline, headline research question, and synthetic bad-input tests in one command:
 
 ```bash
 python -m clinical_platform run \
@@ -27,42 +23,38 @@ python -m clinical_platform run \
   --with-break-tests
 ```
 
-This single command:
-1. Validates all four CSVs and ingests every row into DuckDB (`clinical.duckdb`), logging every rejected/duplicate row (`REJECTED`) and every repaired `STOP < START` row (`FLAGGED_KEPT`, preserving valid `START` with nulled `STOP`) into `quarantine_log` with a non-PII HMAC fingerprint and rule code (zero silent drops).
-2. Normalizes all dates to `YYYY-MM-DD`, prescriptions to generic active ingredients, and lab tests to one canonical unit per LOINC code, recording per-rule row counts in `normalization_audit`.
-3. Strips 19 direct/quasi-identifying columns (names, addresses, SSN/Drivers/Passport, race, ethnicity, state, marital status, geo coordinates), replaces linkage IDs (`Id`/`PATIENT`, `ENCOUNTER`, `PAYER`) with salted HMAC-SHA256 pseudonyms (salt never persisted on disk), applies consistent per-patient ±180-day date shifting with an invariance proof, and runs an automated PII leak scan across all tables.
-4. Answers the primary clinical research question (**66 patients** on the MITRE Coherent dataset, independently verified and invariant with or without date shifting), while persisting global query history beside DuckDB across server restarts and CLI calls (with the headline cohort pre-registered so earlier queries cannot block it).
-5. Runs all **7 adversarial bad-input & privacy self-tests** on isolated synthetic fixtures.
+What this command does:
+1. Validates the four CSVs and loads them into `clinical.duckdb`. Rejected rows and exact duplicates go into `quarantine_log` (`REJECTED`) with a hashed non-PII fingerprint and rule code. Rows where `STOP < START` but `START` is valid are kept with `stop_date = NULL` and logged as `FLAGGED_KEPT`.
+2. Normalizes dates to `YYYY-MM-DD`, prescriptions to lowercase generic active ingredients, and labs to one unit per LOINC code, writing per-rule counts to `normalization_audit`.
+3. Drops 19 direct and quasi-identifying columns (names, addresses, SSN/Drivers/Passport, race, ethnicity, state, marital status, coordinates), replaces linkage IDs (`Id`/`PATIENT`, `ENCOUNTER`, `PAYER`) with salted HMAC-SHA256 pseudonyms (salt is never saved to disk), shifts dates consistently per patient within ±180 days, and scans every table for leaked PII.
+4. Answers the primary research question (**66 patients** on the MITRE Coherent dataset, unchanged with or without date shifting). Query history is persisted beside DuckDB across restarts and CLI runs, with the headline cohort pre-registered so earlier queries cannot block it.
+5. Runs 7 bad-input and privacy tests against isolated synthetic fixtures.
 
-Start the local Query API & lightweight Console on `127.0.0.1:8000`:
+To start the local query API and web UI on `127.0.0.1:8000`:
 
 ```bash
 python -m clinical_platform serve --db clinical.duckdb --host 127.0.0.1 --port 8000
-# Open http://127.0.0.1:8000  (OpenAPI docs at http://127.0.0.1:8000/docs)
+# UI: http://127.0.0.1:8000   OpenAPI docs: http://127.0.0.1:8000/docs
 ```
 
----
+## CLI commands
 
-## CLI Commands
-
-| Command | Purpose |
+| Command | What it does |
 |---|---|
-| `python -m clinical_platform run --data-dir <dir>` | Run full ETL, de-identification, date-shift invariance proof, and headline query (`--no-date-shift`, `--with-break-tests`, `--serve`, `--json`) |
-| `python -m clinical_platform query --db clinical.duckdb --research-question` | Run the headline cohort question + funnel as JSON |
-| `python -m clinical_platform query --db clinical.duckdb --snomed 44054006 --drug metformin --min-age 18 --loinc 4548-4 --lab-op ">" --lab-value 5.7 --lab-timing after` | Run a custom aggregate count (diagnosis, drug, or lab filters only) |
-| `python -m clinical_platform bonuses --db clinical.duckdb` | Inspect Date-Shift Invariance Proof and Global Privacy Firewall summary |
-| `python -m clinical_platform break-tests` | Run all 7 synthetic adversarial / bad-input scenarios |
-| `python -m clinical_platform serve --db clinical.duckdb --host 127.0.0.1 --port 8000` | Start the local FastAPI Query API & Console on `127.0.0.1` |
+| `python -m clinical_platform run --data-dir <dir>` | Run ETL, de-identification, date-shift check, and headline query (`--no-date-shift`, `--with-break-tests`, `--serve`, `--json`) |
+| `python -m clinical_platform query --db clinical.duckdb --research-question` | Print the headline cohort answer and funnel as JSON |
+| `python -m clinical_platform query --db clinical.duckdb --snomed 44054006 --drug metformin --min-age 18 --loinc 4548-4 --lab-op ">" --lab-value 5.7 --lab-timing after` | Run an aggregate count with diagnosis, drug, or lab filters |
+| `python -m clinical_platform bonuses --db clinical.duckdb` | Show date-shift invariance proof and privacy guard status |
+| `python -m clinical_platform break-tests` | Run all 7 synthetic bad-input and privacy tests |
+| `python -m clinical_platform serve --db clinical.duckdb --host 127.0.0.1 --port 8000` | Start the local FastAPI server on `127.0.0.1` |
 
----
-
-## Query API Examples
+## API examples
 
 ```bash
-# Headline research question + cohort funnel
+# Primary research question + funnel
 curl -s http://127.0.0.1:8000/api/v1/research-question | jq
 
-# Clinical cohort query (diagnosis, medication, and lab filters only; HTTP 200 if k >= 10)
+# Aggregate cohort query (HTTP 200 when k >= 10)
 curl -s -X POST http://127.0.0.1:8000/api/v1/query/cohort \
   -H "Content-Type: application/json" \
   -d '{
@@ -71,49 +63,46 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/query/cohort \
     "lab": {"loinc_code": "4548-4", "operator": ">", "value": 5.7, "relative_to_first_medication": "after"}
   }' | jq
 
-# Small-cell refusal example using an unmatched synthetic code (HTTP 403 SUPPRESSED_SMALL_CELL)
+# Unmatched code (< 10) returns HTTP 403 SUPPRESSED_SMALL_CELL
 curl -i -X POST http://127.0.0.1:8000/api/v1/query/cohort \
   -H "Content-Type: application/json" \
   -d '{"diagnosis": {"snomed_code": "000000000"}}'
 
-# ETL normalization, quarantine, and PII-audit report
+# Ingestion, normalization, quarantine, and PII audit summary
 curl -s http://127.0.0.1:8000/api/v1/audit/summary | jq
 
-# Run all 7 synthetic bad-input & privacy firewall tests
+# Synthetic bad-input and privacy test suite
 curl -s -X POST http://127.0.0.1:8000/api/v1/break-tests/run | jq
 ```
 
----
-
-## Running Automated Tests
+## Tests
 
 ```bash
 pytest -v
 ```
 
-Tests cover date/age edge cases (including leap-year birthdays), RxNorm/brand generic drug normalization, LOINC unit conversion & validation, salted HMAC pseudonymization, per-patient date-shift invariance, small-cell suppression (`k < 10`), global differencing & complement blocking on synthetic fixtures (immune to spoofed headers), and real-dataset integration verification.
+The test suite covers calendar date and leap-year age edge cases, generic drug parsing, lab unit conversion, HMAC pseudonymization, date-shift invariance, `STOP_BEFORE_START` repair, small-cell/complement/differencing blocks on synthetic fixtures, persistence across restarts and separate CLI processes, and integration checks against the real dataset when present locally.
 
----
-
-## Project Layout
+## Repo layout
 
 ```text
 clinical_platform/
-├── config.py              # Schemas, PII column policy, privacy threshold (k=10), reference codes
-├── ingest.py              # CSV validation, deduplicated streaming, zero-PII QuarantineSink
-├── normalize.py           # Per-table clinical validation, date/drug/unit normalization, staging
-├── privacy.py             # Salted HMAC-SHA256 pseudonymizer, per-patient date shift, PII scanner
-├── report.py              # DuckDB loader, quality checks, date-shift invariance proof, PipelineReport
-├── pipeline.py            # Lean orchestrator wiring ingest -> normalize -> privacy -> report
+├── config.py              # Schemas, stripped PII columns, k=10 threshold, reference codes
+├── ingest.py              # CSV validation, deduplicated reader, non-PII quarantine/flag log
+├── normalize.py           # Table validation, date/drug/unit normalization, CSV staging
+├── privacy.py             # HMAC-SHA256 pseudonymizer, per-patient date shift, PII scan
+├── report.py              # DuckDB loader, quality checks, date-shift proof, report dataclass
+├── pipeline.py            # Runs ingest -> normalize -> privacy -> report
 ├── normalizers/
-│   ├── dates.py           # Calendar date parsing, validation, exact calendar age
-│   ├── drugs.py           # RxNorm / brand-pack -> canonical generic active ingredient normalizer
-│   └── units.py           # Canonical LOINC units, UCUM aliases, dimensional & IFCC converters
-├── query_engine.py        # Clinical-only aggregate SQL engine + global QueryPrivacyFirewall
-├── break_tests.py         # 7 isolated synthetic adversarial & privacy-attack scenarios
-├── api.py                 # Local FastAPI REST endpoints & minimal static console
-├── cli.py                 # One-command CLI (`run`, `query`, `bonuses`, `break-tests`, `serve`)
-└── static/                # Lean HTML/CSS/JS console (index.html, styles.css, app.js)
-tests/                     # Unit, privacy, API, and real-dataset integration tests
-DESIGN_AND_AI_LOG.md       # One-page design rationale, multi-query defense, limits, and AI log
+│   ├── dates.py           # Calendar date parser and exact age calculation
+│   ├── drugs.py           # RxNorm and brand-pack to generic drug name mapping
+│   └── units.py           # LOINC canonical units, UCUM aliases, and unit conversions
+├── query_engine.py        # Parameterized aggregate SQL + persisted global privacy guard
+├── break_tests.py         # 7 synthetic bad-input and privacy attack tests
+├── api.py                 # FastAPI endpoints and static UI
+├── cli.py                 # CLI entrypoints (`run`, `query`, `bonuses`, `break-tests`, `serve`)
+└── static/                # Local web console (index.html, styles.css, app.js)
+tests/                     # Unit, API, privacy, persistence, and real-dataset tests
+docs/Mini_Clinical_Data_Platform.pptx  # 8-slide project presentation deck
+DESIGN_AND_AI_LOG.md       # One-page design notes, multi-query defense, limits, and AI log
 ```

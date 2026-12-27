@@ -1,4 +1,4 @@
-/* Mini Clinical Data Platform — Lean Client Logic (safe DOM creation only) */
+/* Client script for the local clinical query UI */
 
 function el(tag, attrs = {}, text = "") {
   const node = document.createElement(tag);
@@ -94,7 +94,6 @@ async function bootstrap() {
     fetch("/api/v1/catalog?limit=8").then((r) => r.json()),
   ]);
 
-  // Telemetry
   const tables = audit.tables || {};
   const totalRead = Object.values(tables).reduce((a, t) => a + (t.rows_read || 0), 0);
   const totalQuar = Object.values(tables).reduce((a, t) => a + (t.rows_quarantined || 0), 0);
@@ -107,7 +106,6 @@ async function bootstrap() {
   pii.className = pa.passed ? "ok-text" : "danger-text";
   document.getElementById("tel-shift").textContent = audit.date_shift_enabled ? "ON (±180d)" : "OFF";
 
-  // Research Question + Date-Shift Proof + Funnel
   document.getElementById("rq-text").textContent = rq.question;
   document.getElementById("rq-answer").textContent = rq.allowed ? fmt(rq.answer) : "Suppressed";
   document.getElementById("rq-meta").textContent = `status=${rq.status} · k ≥ ${rq.privacy_threshold}`;
@@ -117,7 +115,7 @@ async function bootstrap() {
   proofEl.replaceChildren();
   for (const [k, v] of [
     ["Unshifted vs Shifted", `${fmt(ds.unshifted_headline_answer)} == ${fmt(ds.shifted_headline_answer)}`],
-    ["Invariance Verified", ds.invariance_verified ? "YES" : "NO"],
+    ["Invariance Check", ds.invariance_verified ? "PASS" : "FAIL"],
     ["Patients Shifted", `${fmt(ds.patients_shifted_nonzero)} / ${fmt(ds.patients_total)}`],
     ["Mean |Offset|", `${ds.mean_abs_shift_days ?? 0} days`],
   ]) {
@@ -142,7 +140,6 @@ async function bootstrap() {
     funnelEl.appendChild(row);
   });
 
-  // Safe Catalog chips
   const chips = document.getElementById("cat-chips");
   chips.replaceChildren();
   for (const d of (cat.diagnoses || []).slice(0, 5)) {
@@ -161,7 +158,6 @@ async function bootstrap() {
     chips.appendChild(b);
   }
 
-  // Warnings & Audit tables
   const warnBox = document.getElementById("audit-warnings");
   warnBox.replaceChildren();
   for (const w of audit.data_quality_warnings || []) {
@@ -203,7 +199,6 @@ async function bootstrap() {
     tNorm.appendChild(tr);
   }
 
-  // Query Form & Presets
   document.getElementById("btn-preset-rq").addEventListener("click", () => {
     setForm({ snomed: "44054006", drug: "metformin", min_age: "18", loinc: "4548-4", op: ">", val: "5.7", timing: "after" });
   });
@@ -216,7 +211,7 @@ async function bootstrap() {
     e.preventDefault();
     const out = document.getElementById("query-result");
     out.className = "outcome";
-    out.replaceChildren(el("p", { class: "muted" }, "Running aggregate query…"));
+    out.replaceChildren(el("p", { class: "muted" }, "Running query…"));
     try {
       const resp = await fetch("/api/v1/query/cohort", {
         method: "POST",
@@ -243,7 +238,7 @@ async function bootstrap() {
   document.getElementById("btn-run-break").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
-    btn.textContent = "Running 7 synthetic tests…";
+    btn.textContent = "Running tests…";
     try {
       const resp = await fetch("/api/v1/break-tests/run", { method: "POST" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -255,7 +250,7 @@ async function bootstrap() {
       document.getElementById("break-summary").replaceChildren(el("span", { class: "pill danger" }, err.message));
     } finally {
       btn.disabled = false;
-      btn.textContent = "Run All 7 Synthetic Tests";
+      btn.textContent = "Run All 7 Tests";
     }
   });
 }

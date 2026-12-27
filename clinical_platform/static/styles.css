@@ -1,4 +1,4 @@
-/* Mini Clinical Data Platform — Lean Editorial Stylesheet */
+/* Styles for the local clinical query UI */
 :root {
   color-scheme: light dark;
   --bg: light-dark(#f6f5f0, #0d131a);

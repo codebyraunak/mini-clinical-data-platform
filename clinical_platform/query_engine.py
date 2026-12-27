@@ -144,7 +144,7 @@ class QueryDecision:
 class QueryPrivacyFirewall:
     """Global privacy guard persisted beside DuckDB and shared across restarts and CLI calls.
 
-    Stores only opaque integer-index hex bitmasks—never patient IDs, PII, or filter text.
+    Stores only opaque integer-index hex bitmasks, never patient IDs, PII, or filter text.
     """
 
     def __init__(

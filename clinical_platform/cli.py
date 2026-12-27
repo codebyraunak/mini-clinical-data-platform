@@ -45,7 +45,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             payload["break_tests"] = break_report
         print(json.dumps(payload, indent=2))
     else:
-        _print_banner("MINI CLINICAL DATA PLATFORM — PIPELINE RUN COMPLETE")
+        _print_banner("Pipeline run complete")
         print(f"Data Folder : {report.data_dir}")
         print(f"DuckDB Store: {report.output_db}")
         print(f"Elapsed     : {report.elapsed_seconds:.2f}s | Date Shifting: {report.date_shift_enabled}")
@@ -159,7 +159,7 @@ def _cmd_break_tests(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        _print_banner("BREAK-YOUR-OWN-PIPELINE — 7 SYNTHETIC ADVERSARIAL SCENARIOS")
+        _print_banner("Bad-input and privacy self-tests (7 synthetic scenarios)")
         for sc in report["scenarios"]:
             mark = "PASS" if sc["passed"] else "FAIL"
             print(f"[{mark}] {sc['title']}")
