@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Mini Clinical Data Platform: quarantine-first clinical ETL, de-identification, and aggregate-only query console." />
+  <meta name="color-scheme" content="light dark" />
+  <title>Mini Clinical Data Platform</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a6a73'/%3E%3Cpath d='M16 7v18M7 16h18' stroke='white' stroke-width='3.5' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="shell">
+      <div class="masthead">
+        <div>
+          <h1>Mini Clinical Data Platform</h1>
+          <p class="subtitle">Quarantine-First ETL · De-Identified DuckDB · Global Aggregate Privacy Firewall</p>
+        </div>
+        <a class="btn" href="/docs" target="_blank" rel="noopener">OpenAPI Docs ↗</a>
+      </div>
+      <div class="telemetry" aria-label="Pipeline telemetry">
+        <div><span class="k">Records Read</span><strong id="tel-rows">—</strong></div>
+        <div><span class="k">Quarantined / Flagged</span><strong id="tel-quar">—</strong></div>
+        <div><span class="k">PII Leak Audit</span><strong id="tel-pii">—</strong></div>
+        <div><span class="k">Date Shifting</span><strong id="tel-shift">—</strong></div>
+        <div><span class="k">Privacy Floor</span><strong id="tel-k">k ≥ 10 (Persisted)</strong></div>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell main-content">
+    <div class="tablist" role="tablist" aria-label="Platform views">
+      <button type="button" role="tab" id="tab-rq" aria-selected="true" tabindex="0">Research Question</button>
+      <button type="button" role="tab" id="tab-query" aria-selected="false" tabindex="-1">Aggregate Query API</button>
+      <button type="button" role="tab" id="tab-audit" aria-selected="false" tabindex="-1">Audit &amp; Break Tests</button>
+    </div>
+
+    <div class="panel-stack">
+      <!-- Panel 1: Research Question & Date-Shift Invariance -->
+      <section role="tabpanel" id="panel-rq" aria-labelledby="tab-rq">
+        <div class="panel-inner two-col">
+          <article class="card">
+            <p class="eyebrow">Primary Research Question</p>
+            <blockquote class="quote" id="rq-text">Loading…</blockquote>
+            <div class="answer-box">
+              <div class="answer-num" id="rq-answer">—</div>
+              <div>
+                <strong>Qualifying Patients</strong>
+                <p class="muted" id="rq-meta"></p>
+              </div>
+            </div>
+            <div class="proof-box" id="date-shift-proof"></div>
+          </article>
+
+          <article class="card">
+            <p class="eyebrow">Cohort Attrition</p>
+            <h2>Funnel Breakdown</h2>
+            <div class="funnel" id="rq-funnel"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Panel 2: Clinical-Only Aggregate Query API -->
+      <section role="tabpanel" id="panel-query" aria-labelledby="tab-query" hidden="until-found">
+        <div class="panel-inner two-col">
+          <article class="card">
+            <p class="eyebrow">Clinical Filters Only</p>
+            <h2>Aggregate Cohort Query</h2>
+            <p class="muted">Filter by diagnosis, normalized generic drug, or canonical lab value. One global query history is persisted beside DuckDB across restarts and CLI calls.</p>
+            <div class="btn-row" style="margin-block-end: 1rem;">
+              <button type="button" class="btn" id="btn-preset-rq">Preset: Headline Question</button>
+              <button type="button" class="btn" id="btn-preset-empty">Preset: Unmatched Code (&lt;10)</button>
+              <button type="button" class="btn" id="btn-clear">Clear</button>
+            </div>
+            <form id="cohort-form" class="form-grid">
+              <label>Diagnosis SNOMED<input id="f-snomed" placeholder="e.g. 44054006" autocomplete="off" /></label>
+              <label>Diagnosis Contains<input id="f-cond" placeholder="e.g. Diabetes" autocomplete="off" /></label>
+              <label>Generic Drug<input id="f-drug" placeholder="e.g. metformin" autocomplete="off" /></label>
+              <label>Min Age at 1st Start<input id="f-min-age" type="number" min="0" max="120" placeholder="e.g. 18" /></label>
+              <label>Lab LOINC<input id="f-loinc" placeholder="e.g. 4548-4" autocomplete="off" /></label>
+              <label>Lab Operator
+                <select id="f-op">
+                  <option value=">">&gt;</option>
+                  <option value=">=">&gt;=</option>
+                  <option value="<">&lt;</option>
+                  <option value="<=">&lt;=</option>
+                  <option value="=">=</option>
+                </select>
+              </label>
+              <label>Lab Value<input id="f-val" type="number" step="any" placeholder="e.g. 5.7" /></label>
+              <label>Timing vs 1st Drug
+                <select id="f-timing">
+                  <option value="any">Any date</option>
+                  <option value="after">Strictly later day (&gt;)</option>
+                  <option value="on_or_after">On or after (&gt;=)</option>
+                  <option value="before">Strictly before (&lt;)</option>
+                </select>
+              </label>
+              <div class="btn-row full-span">
+                <button type="submit" class="btn primary">Run Aggregate Query</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="card">
+            <p class="eyebrow">Global Privacy Firewall</p>
+            <h2>Query Outcome</h2>
+            <div class="outcome" id="query-result" aria-live="polite">
+              <strong>Ready</strong>
+              <p class="muted">Enforces k ≥ 10 suppression, complement blocking, and persisted global multi-query differencing protection.</p>
+            </div>
+            <h3 style="margin: 1.15rem 0 0.5rem; font-size: 0.9rem;">Safe Catalog (k ≥ 10 only)</h3>
+            <div class="chip-list" id="cat-chips"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Panel 3: ETL Audit & Synthetic Break-Pipeline Tests -->
+      <section role="tabpanel" id="panel-audit" aria-labelledby="tab-audit" hidden="until-found">
+        <div class="panel-inner">
+          <div id="audit-warnings"></div>
+
+          <article class="card">
+            <div class="row-between">
+              <div>
+                <p class="eyebrow">Synthetic Fixtures Only</p>
+                <h2>Break-Your-Own-Pipeline Self-Tests (7 Scenarios)</h2>
+              </div>
+              <div class="btn-row">
+                <span id="break-summary"></span>
+                <button type="button" class="btn primary" id="btn-run-break">Run All 7 Synthetic Tests</button>
+              </div>
+            </div>
+            <div class="break-grid" id="break-scenarios"></div>
+          </article>
+
+          <article class="card">
+            <p class="eyebrow">Ingestion &amp; Normalization</p>
+            <h2>Table Counts &amp; Rule Impact</h2>
+            <div tabindex="0" role="region" aria-labelledby="cap-ing" class="table-wrap" style="margin-block-end: 1rem;">
+              <table>
+                <caption id="cap-ing">Table Ingestion, Quarantine &amp; Flag Summary</caption>
+                <thead><tr><th>Table</th><th class="num">Read</th><th class="num">Admitted</th><th class="num">Quarantined</th><th class="num">Flagged</th><th>Rules</th></tr></thead>
+                <tbody id="tbl-ing"></tbody>
+              </table>
+            </div>
+            <div tabindex="0" role="region" aria-labelledby="cap-norm" class="table-wrap">
+              <table>
+                <caption id="cap-norm">Per-Rule Normalization &amp; Privacy Impact</caption>
+                <thead><tr><th>Table</th><th>Rule</th><th>Action</th><th class="num">Rows</th><th>Description</th></tr></thead>
+                <tbody id="tbl-norm"></tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
