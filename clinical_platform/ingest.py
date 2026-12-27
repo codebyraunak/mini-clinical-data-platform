@@ -14,7 +14,7 @@ from clinical_platform.privacy import PrivacyEngine
 
 @dataclass
 class TableSummary:
-    """Per-table ingestion, quarantine (rejected), and flag (kept-with-repair) counts."""
+    """Per-table ingestion, quarantine (rejected), flag (kept-with-repair), and missing-field counts."""
 
     table: str
     rows_read: int = 0
@@ -23,6 +23,7 @@ class TableSummary:
     rows_flagged: int = 0
     quarantine_by_rule: dict[str, int] = field(default_factory=dict)
     flagged_by_rule: dict[str, int] = field(default_factory=dict)
+    missing_by_column: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -33,11 +34,12 @@ class TableSummary:
             "rows_flagged": self.rows_flagged,
             "quarantine_by_rule": self.quarantine_by_rule,
             "flagged_by_rule": self.flagged_by_rule,
+            "missing_by_column": self.missing_by_column,
         }
 
 
 def validate_data_dir(data_dir: Path) -> None:
-    """Verify that data_dir contains all four required CSV files and required columns."""
+    """Verify that data_dir contains all four required CSV files, unique headers, and required columns."""
     if not data_dir.exists() or not data_dir.is_dir():
         raise FileNotFoundError(f"Data directory does not exist: {data_dir}")
 
@@ -45,11 +47,19 @@ def validate_data_dir(data_dir: Path) -> None:
         path = data_dir / filename
         if not path.is_file():
             raise FileNotFoundError(f"Missing required CSV file: {path}")
-        with path.open("r", encoding="utf-8", newline="") as handle:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
             header = next(csv.reader(handle), None)
             if not header:
                 raise ValueError(f"CSV file is empty: {path}")
-            missing = [col for col in required_cols if col not in header]
+            seen_cols: set[str] = set()
+            duplicates: list[str] = []
+            for col_name in header:
+                if col_name in seen_cols:
+                    duplicates.append(col_name)
+                seen_cols.add(col_name)
+            if duplicates:
+                raise ValueError(f"{filename} contains duplicate column headers: {sorted(set(duplicates))}")
+            missing = [col for col in required_cols if col not in seen_cols]
             if missing:
                 raise ValueError(f"{filename} is missing required columns: {missing}")
 
@@ -130,8 +140,8 @@ def iter_deduplicated_rows(
     summaries: dict[str, TableSummary],
     quarantine: QuarantineSink,
 ) -> tuple[dict[str, int], Iterator[tuple[int, list[str]]]]:
-    """Open a CSV file and yield non-duplicate, well-formed rows after header indexing."""
-    handle = csv_path.open("r", encoding="utf-8", newline="")
+    """Open a CSV file and yield non-duplicate rows with exact expected column count."""
+    handle = csv_path.open("r", encoding="utf-8-sig", newline="")
     reader = csv.reader(handle)
     header = next(reader)
     col_index = {name: i for i, name in enumerate(header)}
@@ -142,7 +152,7 @@ def iter_deduplicated_rows(
         try:
             for row_num, row in enumerate(reader, start=2):
                 summaries[table_name].rows_read += 1
-                if len(row) < expected_len:
+                if len(row) != expected_len:
                     quarantine.record(
                         table_name,
                         row_num,

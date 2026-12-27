@@ -1,13 +1,15 @@
 """Privacy-preserving aggregate-only clinical query engine with persisted global Query Privacy Firewall.
 
 Enforces:
-1. Aggregate-only counts over diagnosis, medication, and lab filters (no race/state/PII filters).
+1. Aggregate-only counts over diagnosis, medication, and lab filters (extra fields forbidden).
 2. Small-cell suppression: refuses any cohort count below k=10 (including 0).
-3. One shared global query history persisted beside DuckDB (survives restarts & separate CLI calls):
+3. One shared global query history persisted beside DuckDB (cross-platform file locking for
+   Linux/macOS/Windows; survives server restarts & separate CLI calls; never silently evicts):
    - Pre-registers the primary headline research cohort so earlier queries cannot block it.
    - Complement-to-universe disclosure guard: blocks queries leaving 1..(k-1) patients out of N.
    - Pairwise differencing & 3-query triangulation guard: blocks sequential queries whose set
      difference isolates 1..(k-1) patients across all clients.
+4. Non-PII persisted query audit log recording allowed and blocked attempts for the Privacy Center.
 """
 
 from __future__ import annotations
@@ -17,19 +19,27 @@ import json
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
+except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
-import duckdb
-from pydantic import BaseModel, Field, model_validator
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
+import duckdb
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from clinical_platform import __version__
 from clinical_platform.config import (
     ADULT_MIN_AGE_YEARS,
     HBA1C_LOINC_CODE,
@@ -46,6 +56,8 @@ DecisionStatus = Literal[
     "SUPPRESSED_SMALL_CELL",
     "BLOCKED_COMPLEMENT_DISCLOSURE",
     "BLOCKED_DIFFERENCING_RISK",
+    "BLOCKED_HISTORY_CAPACITY",
+    "BLOCKED_STATE_ERROR",
 ]
 
 _ALLOWED_SQL_OPS: dict[str, str] = {
@@ -57,30 +69,82 @@ _ALLOWED_SQL_OPS: dict[str, str] = {
 }
 
 
+@contextlib.contextmanager
+def cross_platform_file_lock(lock_path: Path, timeout_seconds: float = 10.0) -> Iterator[None]:
+    """Acquire an exclusive inter-process file lock on POSIX (fcntl) or Windows (msvcrt)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_fh:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            # Ensure at least 1 byte exists for byte-range locking
+            lock_fh.seek(0, os.SEEK_END)
+            if lock_fh.tell() == 0:
+                lock_fh.write(b"\0")
+                lock_fh.flush()
+            deadline = time.monotonic() + timeout_seconds
+            acquired = False
+            while True:
+                try:
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring file lock: {lock_path}")
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                if acquired:
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover - exotic platform fallback
+            yield
+
+
+def _escape_like_pattern(term: str) -> str:
+    """Escape SQL LIKE wildcard characters so user text matches literally."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class DiagnosisFilter(BaseModel):
-    snomed_code: str | None = Field(default=None, description="Exact SNOMED CT code, e.g. '44054006'")
+    model_config = ConfigDict(extra="forbid")
+
+    snomed_code: str | None = Field(default=None, max_length=64, description="Exact SNOMED CT code, e.g. '44054006'")
     description_contains: str | None = Field(
-        default=None, description="Case-insensitive substring match on condition description"
+        default=None, max_length=120, description="Case-insensitive substring match on condition description"
     )
 
     @model_validator(mode="after")
     def _at_least_one(self) -> "DiagnosisFilter":
-        if not self.snomed_code and not self.description_contains:
+        if not (self.snomed_code and self.snomed_code.strip()) and not (
+            self.description_contains and self.description_contains.strip()
+        ):
             raise ValueError("DiagnosisFilter requires snomed_code or description_contains")
         return self
 
 
 class MedicationFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     generic_name: str | None = Field(
-        default=None, description="Normalized generic active ingredient, e.g. 'metformin'"
+        default=None, max_length=120, description="Normalized generic active ingredient, e.g. 'metformin'"
     )
-    rxnorm_code: str | None = Field(default=None, description="Exact RxNorm code, e.g. '860975'")
+    rxnorm_code: str | None = Field(default=None, max_length=64, description="Exact RxNorm code, e.g. '860975'")
     min_age_at_first_start: int | None = Field(default=None, ge=0, le=130)
     max_age_at_first_start: int | None = Field(default=None, ge=0, le=130)
 
     @model_validator(mode="after")
     def _validate(self) -> "MedicationFilter":
-        if not self.generic_name and not self.rxnorm_code:
+        if not (self.generic_name and self.generic_name.strip()) and not (
+            self.rxnorm_code and self.rxnorm_code.strip()
+        ):
             raise ValueError("MedicationFilter requires generic_name or rxnorm_code")
         if (
             self.min_age_at_first_start is not None
@@ -92,7 +156,9 @@ class MedicationFilter(BaseModel):
 
 
 class LabFilter(BaseModel):
-    loinc_code: str = Field(..., min_length=1, description="LOINC observation code, e.g. '4548-4'")
+    model_config = ConfigDict(extra="forbid")
+
+    loinc_code: str = Field(..., min_length=1, max_length=64, description="LOINC observation code, e.g. '4548-4'")
     operator: ComparisonOp = Field(default=">", description="Comparison operator against canonical value")
     value: float = Field(..., description="Threshold value in canonical lab units")
     relative_to_first_medication: RelativeTiming = Field(
@@ -103,6 +169,8 @@ class LabFilter(BaseModel):
 
 class CohortQuery(BaseModel):
     """Structured aggregate cohort count request (diagnosis, medication, and lab filters only)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     diagnosis: DiagnosisFilter | None = None
     medication: MedicationFilter | None = None
@@ -119,6 +187,43 @@ class CohortQuery(BaseModel):
                 "lab.relative_to_first_medication requires a medication filter to establish the reference date"
             )
         return self
+
+    def human_summary(self) -> str:
+        """Render a concise, non-PII human-readable summary of clinical filters."""
+        parts: list[str] = []
+        if self.diagnosis is not None:
+            dx_bits = []
+            if self.diagnosis.snomed_code:
+                dx_bits.append(f"SNOMED {self.diagnosis.snomed_code.strip()}")
+            if self.diagnosis.description_contains:
+                dx_bits.append(f"dx~'{self.diagnosis.description_contains.strip()}'")
+            parts.append("Diagnosis(" + ", ".join(dx_bits) + ")")
+        if self.medication is not None:
+            med_bits = []
+            if self.medication.generic_name:
+                med_bits.append(self.medication.generic_name.strip().lower())
+            if self.medication.rxnorm_code:
+                med_bits.append(f"RxNorm {self.medication.rxnorm_code.strip()}")
+            if self.medication.min_age_at_first_start is not None:
+                med_bits.append(f"age>={self.medication.min_age_at_first_start}")
+            if self.medication.max_age_at_first_start is not None:
+                med_bits.append(f"age<={self.medication.max_age_at_first_start}")
+            parts.append("Medication(" + ", ".join(med_bits) + ")")
+        if self.lab is not None:
+            timing = f", {self.lab.relative_to_first_medication} 1st med" if self.lab.relative_to_first_medication != "any" else ""
+            parts.append(f"Lab({self.lab.loinc_code.strip()} {self.lab.operator} {self.lab.value}{timing})")
+        return " AND ".join(parts) if parts else "All admitted patients"
+
+
+class CohortCompareRequest(BaseModel):
+    """Compare two clinical cohorts side-by-side through the same global privacy firewall."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label_a: str = Field(default="Cohort A", min_length=1, max_length=80)
+    cohort_a: CohortQuery
+    label_b: str = Field(default="Cohort B", min_length=1, max_length=80)
+    cohort_b: CohortQuery
 
 
 @dataclass(frozen=True)
@@ -145,6 +250,7 @@ class QueryPrivacyFirewall:
     """Global privacy guard persisted beside DuckDB and shared across restarts and CLI calls.
 
     Stores only opaque integer-index hex bitmasks, never patient IDs, PII, or filter text.
+    Never silently evicts previously disclosed cohorts: fails closed on capacity or corruption.
     """
 
     def __init__(
@@ -152,7 +258,7 @@ class QueryPrivacyFirewall:
         *,
         threshold: int = SMALL_CELL_THRESHOLD,
         universe_size: int = 0,
-        max_history: int = 512,
+        max_history: int = 2048,
         state_path: Path | None = None,
         build_id: str = "",
     ) -> None:
@@ -165,6 +271,7 @@ class QueryPrivacyFirewall:
         self._lock = threading.Lock()
         self._history: list[int] = []
         self._pinned_count: int = 0
+        self._state_corrupted: bool = False
         with self._locked_state():
             self._load_from_disk_unlocked()
 
@@ -174,32 +281,34 @@ class QueryPrivacyFirewall:
             if self.lock_path is None:
                 yield
                 return
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.lock_path.open("a+", encoding="utf-8") as lock_fh:
-                if fcntl is not None:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    if fcntl is not None:
-                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            with cross_platform_file_lock(self.lock_path):
+                yield
 
     def _load_from_disk_unlocked(self) -> None:
+        self._state_corrupted = False
         if self.state_path is None or not self.state_path.is_file():
             return
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if data.get("build_id", "") != self.build_id:
-            self._history = []
-            self._pinned_count = 0
-            return
-        raw_hex = data.get("history_hex", [])
-        if isinstance(raw_hex, list):
-            self._history = [int(h, 16) for h in raw_hex if isinstance(h, str)]
+            if not isinstance(data, dict) or not isinstance(data.get("history_hex", []), list):
+                self._state_corrupted = True
+                return
+            if data.get("build_id", "") != self.build_id:
+                self._history = []
+                self._pinned_count = 0
+                return
+            raw_hex = data.get("history_hex", [])
+            parsed: list[int] = []
+            for h in raw_hex:
+                if not isinstance(h, str):
+                    self._state_corrupted = True
+                    return
+                parsed.append(int(h, 16))
+            self._history = parsed
             pinned = int(data.get("pinned_count", 0))
             self._pinned_count = max(0, min(pinned, len(self._history)))
+        except (OSError, ValueError, TypeError):
+            self._state_corrupted = True
 
     def _save_to_disk_unlocked(self) -> None:
         if self.state_path is None:
@@ -234,11 +343,7 @@ class QueryPrivacyFirewall:
             return len(self._history)
 
     def seed_pinned(self, member_mask: int) -> bool:
-        """Pre-register a canonical cohort (e.g. headline research question) in global history.
-
-        Ensures no earlier ad-hoc query can block the headline research question, while any
-        overlapping query differing by 1..(k-1) patients is blocked immediately.
-        """
+        """Pre-register a canonical cohort (e.g. headline research question) in global history."""
         count = member_mask.bit_count()
         if count < self.threshold:
             return False
@@ -247,15 +352,17 @@ class QueryPrivacyFirewall:
 
         with self._locked_state():
             self._load_from_disk_unlocked()
+            if self._state_corrupted:
+                return False
             if member_mask in self._history:
                 idx = self._history.index(member_mask)
                 if idx < self._pinned_count:
                     return True
                 self._history.pop(idx)
+            if len(self._history) >= self.max_history:
+                return False
             self._history.insert(0, member_mask)
             self._pinned_count = min(self._pinned_count + 1, self.max_history)
-            if len(self._history) > self.max_history:
-                self._history.pop(self._pinned_count)
             self._save_to_disk_unlocked()
             return True
 
@@ -290,9 +397,20 @@ class QueryPrivacyFirewall:
                     ),
                 )
 
-        # 3. Persisted global pairwise differencing & 3-query triangulation guard
+        # 3. Persisted global pairwise differencing & 3-query triangulation guard (fail-closed)
         with self._locked_state():
             self._load_from_disk_unlocked()
+            if self._state_corrupted:
+                return QueryDecision(
+                    allowed=False,
+                    status="BLOCKED_STATE_ERROR",
+                    patient_count=None,
+                    threshold=self.threshold,
+                    message=(
+                        "Query refused: persisted privacy history file could not be verified. "
+                        "Failing closed until the database is rebuilt."
+                    ),
+                )
 
             for prev in self._history:
                 if prev == member_mask:
@@ -361,10 +479,19 @@ class QueryPrivacyFirewall:
                                 ),
                             )
 
+            if len(self._history) >= self.max_history:
+                return QueryDecision(
+                    allowed=False,
+                    status="BLOCKED_HISTORY_CAPACITY",
+                    patient_count=None,
+                    threshold=self.threshold,
+                    message=(
+                        f"Query refused: global privacy history reached its safe ceiling ({self.max_history} unique cohorts). "
+                        "Older disclosures are never silently evicted."
+                    ),
+                )
+
             self._history.append(member_mask)
-            if len(self._history) > self.max_history:
-                evict_idx = self._pinned_count if self._pinned_count < len(self._history) else 0
-                self._history.pop(evict_idx)
             self._save_to_disk_unlocked()
 
         return QueryDecision(
@@ -376,6 +503,90 @@ class QueryPrivacyFirewall:
         )
 
 
+class QueryAuditLog:
+    """Persisted non-PII JSONL audit log of aggregate query outcomes (including blocked attempts)."""
+
+    def __init__(self, log_path: Path | None, *, build_id: str = "", max_entries: int = 500) -> None:
+        self.log_path = log_path
+        self.lock_path = log_path.with_suffix(".lock") if log_path is not None else None
+        self.build_id = build_id
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+
+    def record(
+        self,
+        *,
+        source: str,
+        filter_summary: str,
+        decision: QueryDecision,
+    ) -> None:
+        if self.log_path is None or self.lock_path is None:
+            return
+        entry = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "build_id": self.build_id,
+            "source": source,
+            "allowed": decision.allowed,
+            "status": decision.status,
+            "filter_summary": filter_summary[:240],
+            "disclosed_count": decision.patient_count if decision.allowed else None,
+        }
+        with self._lock:
+            with cross_platform_file_lock(self.lock_path):
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(entry) + "\n")
+
+    def summarize(self, limit: int = 40) -> dict[str, Any]:
+        if self.log_path is None or self.lock_path is None or not self.log_path.is_file():
+            return {
+                "total_queries": 0,
+                "allowed_count": 0,
+                "blocked_count": 0,
+                "blocked_by_status": {},
+                "recent_events": [],
+            }
+        entries: list[dict[str, Any]] = []
+        with self._lock:
+            with cross_platform_file_lock(self.lock_path):
+                try:
+                    for line in self.log_path.read_text(encoding="utf-8").splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        obj = json.loads(line)
+                        if isinstance(obj, dict) and obj.get("build_id", "") == self.build_id:
+                            entries.append(obj)
+                except (OSError, json.JSONDecodeError):
+                    entries = []
+
+        allowed_count = sum(1 for e in entries if e.get("allowed"))
+        blocked_entries = [e for e in entries if not e.get("allowed")]
+        blocked_by_status: dict[str, int] = {}
+        for e in blocked_entries:
+            st = str(e.get("status", "UNKNOWN"))
+            blocked_by_status[st] = blocked_by_status.get(st, 0) + 1
+
+        recent = [
+            {
+                "timestamp_utc": e.get("timestamp_utc"),
+                "source": e.get("source"),
+                "allowed": bool(e.get("allowed")),
+                "status": e.get("status"),
+                "filter_summary": e.get("filter_summary"),
+                "disclosed_count": e.get("disclosed_count"),
+            }
+            for e in reversed(entries[-limit:])
+        ]
+        return {
+            "total_queries": len(entries),
+            "allowed_count": allowed_count,
+            "blocked_count": len(blocked_entries),
+            "blocked_by_status": blocked_by_status,
+            "recent_events": recent,
+        }
+
+
 class ClinicalQueryEngine:
     """Read-only aggregate query service backed by the cleaned DuckDB clinical database."""
 
@@ -385,6 +596,7 @@ class ClinicalQueryEngine:
         *,
         small_cell_threshold: int = SMALL_CELL_THRESHOLD,
         history_path: str | Path | None = None,
+        max_history: int = 2048,
     ) -> None:
         self.db_path = Path(db_path).resolve()
         if not self.db_path.is_file():
@@ -392,6 +604,7 @@ class ClinicalQueryEngine:
         self.threshold = small_cell_threshold
         self._patient_index = self._load_opaque_patient_index()
         meta = self.get_metadata()
+        self.build_id = meta.get("build_id", "")
         resolved_history = (
             Path(history_path).resolve()
             if history_path is not None
@@ -400,10 +613,19 @@ class ClinicalQueryEngine:
         self.privacy_firewall = QueryPrivacyFirewall(
             threshold=small_cell_threshold,
             universe_size=len(self._patient_index),
+            max_history=max_history,
             state_path=resolved_history,
-            build_id=meta.get("build_id", ""),
+            build_id=self.build_id,
+        )
+        self.audit_log = QueryAuditLog(
+            self.db_path.parent / f"{self.db_path.name}.query_audit.jsonl",
+            build_id=self.build_id,
         )
         self._seed_headline_cohort()
+
+    @property
+    def universe_size(self) -> int:
+        return len(self._patient_index)
 
     @staticmethod
     def _headline_query() -> CohortQuery:
@@ -444,12 +666,12 @@ class ClinicalQueryEngine:
         if query.diagnosis is not None:
             dx = query.diagnosis
             dx_conds: list[str] = []
-            if dx.snomed_code:
+            if dx.snomed_code and dx.snomed_code.strip():
                 dx_conds.append("snomed_code = ?")
                 params.append(dx.snomed_code.strip())
-            if dx.description_contains:
-                dx_conds.append("LOWER(description) LIKE LOWER(?)")
-                params.append(f"%{dx.description_contains.strip()}%")
+            if dx.description_contains and dx.description_contains.strip():
+                dx_conds.append("LOWER(description) LIKE LOWER(?) ESCAPE '\\'")
+                params.append(f"%{_escape_like_pattern(dx.description_contains.strip())}%")
             ctes.append(
                 f"dx_cohort AS (SELECT DISTINCT patient_id FROM conditions WHERE {' AND '.join(dx_conds)})"
             )
@@ -458,12 +680,12 @@ class ClinicalQueryEngine:
         if query.medication is not None:
             med = query.medication
             med_conds: list[str] = []
-            if med.generic_name:
+            if med.generic_name and med.generic_name.strip():
                 token = med.generic_name.strip().lower()
                 med_conds.append("(generic_name = ? OR instr(ingredient_tokens, ?) > 0)")
                 params.append(token)
                 params.append(f"|{token}|")
-            if med.rxnorm_code:
+            if med.rxnorm_code and med.rxnorm_code.strip():
                 med_conds.append("rxnorm_code = ?")
                 params.append(med.rxnorm_code.strip())
 
@@ -538,12 +760,22 @@ class ClinicalQueryEngine:
                 mask |= 1 << idx
         return mask
 
-    def query_cohort(self, query: CohortQuery) -> dict[str, Any]:
+    def query_cohort(
+        self,
+        query: CohortQuery,
+        *,
+        source: str = "cohort_query",
+        record_audit: bool = True,
+    ) -> dict[str, Any]:
         """Run a privacy-checked aggregate cohort count against the persisted global history."""
         member_mask = self._matching_patient_mask(query)
         decision = self.privacy_firewall.check_and_record(member_mask)
+        summary = query.human_summary()
+        if record_audit:
+            self.audit_log.record(source=source, filter_summary=summary, decision=decision)
         result = decision.to_dict()
         result["filters"] = query.model_dump(exclude_none=True)
+        result["explainable_summary"] = summary
         return result
 
     def answer_primary_research_question(self) -> dict[str, Any]:
@@ -581,15 +813,12 @@ class ClinicalQueryEngine:
             ),
         ]
 
-        # The headline cohort is pre-registered in global history, so earlier ad-hoc queries can
-        # never block it; any intermediate stage differing by 1..9 patients from a prior query is
-        # suppressed instead.
         final_stage_id, final_label, final_query = stages[-1]
-        final_result = self.query_cohort(final_query)
+        final_result = self.query_cohort(final_query, source="research_question", record_audit=False)
 
         funnel: list[dict[str, Any]] = []
         for stage_id, label, q in stages[:-1]:
-            res = self.query_cohort(q)
+            res = self.query_cohort(q, source="research_question", record_audit=False)
             funnel.append(
                 {
                     "stage": stage_id,
@@ -631,12 +860,13 @@ class ClinicalQueryEngine:
         date_shift_proof = json.loads(meta.get("date_shift_proof_json", "{}"))
         return {
             "bonus_1_date_shifting": {
-                "title": "Consistent Per-Patient Date Shifting with Invariance Proof",
+                "title": "Consistent Per-Patient Date Shifting with Verified Invariance Proof",
                 "proof": date_shift_proof,
                 "design_note": (
                     "Each patient receives a deterministic HMAC-derived non-zero day offset in [-180, +180] "
                     "applied uniformly across all four tables. Exact integer age_at_event_years is computed "
-                    "from unshifted dates prior to shifting so leap-year birthday boundaries cannot drift."
+                    "from unshifted dates prior to shifting, and all day intervals and age checksums are "
+                    "verified against DuckDB."
                 ),
             },
             "bonus_2_privacy_firewall": {
@@ -653,10 +883,12 @@ class ClinicalQueryEngine:
                     f"Small-cell suppression floor (k >= {self.threshold}, including 0)",
                     f"Complement-to-universe disclosure guard (blocks queries excluding 1..{self.threshold - 1} of N)",
                     f"Persisted global pairwise differencing & 3-query triangulation guard (blocks differences < {self.threshold})",
+                    "No silent history eviction (fails closed on capacity or state corruption)",
                     "Headline research cohort pre-registered so earlier queries cannot block it",
-                    "Clinical-only query surface (diagnosis, medication, and lab filters; no race/state slicing)",
+                    "Clinical-only query surface with extra='forbid' (no demographic/PII fields accepted)",
                 ],
                 "global_queries_recorded": self.privacy_firewall.recorded_query_count,
+                "history_capacity": self.privacy_firewall.max_history,
                 "history_persisted": self.privacy_firewall.state_path is not None,
             },
         }
@@ -697,13 +929,14 @@ class ClinicalQueryEngine:
             ).fetchall()
 
         return {
-            "schema_version": meta.get("schema_version", "1.3.0"),
+            "schema_version": meta.get("schema_version", __version__),
             "date_shift_enabled": meta.get("date_shift_enabled") == "true",
             "small_cell_threshold": int(meta.get("small_cell_threshold", str(self.threshold))),
             "elapsed_seconds": float(meta.get("elapsed_seconds", "0")),
             "tables": json.loads(meta.get("table_summaries_json", "{}")),
             "privacy_audit": json.loads(meta.get("privacy_audit_json", "{}")),
             "date_shift_proof": json.loads(meta.get("date_shift_proof_json", "{}")),
+            "data_quality_score": json.loads(meta.get("data_quality_score_json", "{}")),
             "normalization_rules": [
                 {
                     "table_name": r[0],
@@ -742,7 +975,8 @@ class ClinicalQueryEngine:
         }
 
     def get_catalog(self, limit: int = 25) -> dict[str, Any]:
-        """Return safe aggregate-only lookup catalog (strictly items with >= k distinct patients)."""
+        """Return safe aggregate-only lookup catalog (strictly items with >= k distinct patients and complement safe)."""
+        n_total = self.universe_size
         with self._connect() as con:
             diagnoses = con.execute(
                 """
@@ -750,10 +984,11 @@ class ClinicalQueryEngine:
                 FROM conditions
                 GROUP BY snomed_code
                 HAVING COUNT(DISTINCT patient_id) >= ?
+                   AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
                 ORDER BY n DESC
                 LIMIT ?
                 """,
-                [self.threshold, limit],
+                [self.threshold, n_total, n_total, self.threshold, limit],
             ).fetchall()
             medications = con.execute(
                 """
@@ -761,10 +996,11 @@ class ClinicalQueryEngine:
                 FROM medications
                 GROUP BY generic_name
                 HAVING COUNT(DISTINCT patient_id) >= ?
+                   AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
                 ORDER BY n DESC
                 LIMIT ?
                 """,
-                [self.threshold, limit],
+                [self.threshold, n_total, n_total, self.threshold, limit],
             ).fetchall()
             labs = con.execute(
                 """
@@ -775,10 +1011,11 @@ class ClinicalQueryEngine:
                 WHERE value_type = 'numeric' AND canonical_unit IS NOT NULL
                 GROUP BY loinc_code
                 HAVING COUNT(DISTINCT patient_id) >= ?
+                   AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
                 ORDER BY n DESC
                 LIMIT ?
                 """,
-                [self.threshold, limit],
+                [self.threshold, n_total, n_total, self.threshold, limit],
             ).fetchall()
 
         return {

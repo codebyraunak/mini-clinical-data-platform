@@ -27,9 +27,11 @@ from clinical_platform.privacy import PrivacyEngine, scan_database_for_pii
 from clinical_platform.report import (
     PipelineReport,
     build_date_shift_proof,
+    compute_data_quality_score,
     detect_data_quality_warnings,
     load_staged_tables,
-    persist_metadata_and_warnings,
+    persist_metadata,
+    persist_warnings,
 )
 
 __all__ = ["PipelineReport", "TableSummary", "run_pipeline"]
@@ -57,7 +59,11 @@ def run_pipeline(
     }
     pii_probes: dict[str, set[str]] = {
         "raw_patient_id": set(),
+        "raw_encounter_id": set(),
+        "raw_payer_id": set(),
         "ssn": set(),
+        "drivers": set(),
+        "passport": set(),
         "first_name": set(),
         "last_name": set(),
         "address": set(),
@@ -76,16 +82,47 @@ def run_pipeline(
 
         with QuarantineSink(staged["quarantine"], privacy, summaries) as quarantine:
             registry = normalize_patients(
-                src_dir / "patients.csv", staged["patients"], privacy, summaries, quarantine, norm_counts, pii_probes
+                src_dir / "patients.csv",
+                staged["patients"],
+                privacy,
+                summaries,
+                quarantine,
+                norm_counts,
+                pii_probes,
+                trackers,
             )
             normalize_conditions(
-                src_dir / "conditions.csv", staged["conditions"], registry, privacy, summaries, quarantine, norm_counts, trackers
+                src_dir / "conditions.csv",
+                staged["conditions"],
+                registry,
+                privacy,
+                summaries,
+                quarantine,
+                norm_counts,
+                trackers,
+                pii_probes,
             )
             normalize_medications(
-                src_dir / "medications.csv", staged["medications"], registry, privacy, summaries, quarantine, norm_counts, trackers
+                src_dir / "medications.csv",
+                staged["medications"],
+                registry,
+                privacy,
+                summaries,
+                quarantine,
+                norm_counts,
+                trackers,
+                pii_probes,
             )
             normalize_observations(
-                src_dir / "observations.csv", staged["observations"], registry, privacy, summaries, quarantine, norm_counts, trackers
+                src_dir / "observations.csv",
+                staged["observations"],
+                registry,
+                privacy,
+                summaries,
+                quarantine,
+                norm_counts,
+                trackers,
+                pii_probes,
             )
 
         for tbl_name, summary in summaries.items():
@@ -102,11 +139,13 @@ def run_pipeline(
         try:
             load_staged_tables(con, staged, norm_counts)
             warnings_list = detect_data_quality_warnings(con)
+            persist_warnings(con, warnings_list)
 
             pii_audit = scan_database_for_pii(con, pii_probes)
             pii_audit["stripped_pii_columns"] = list(STRIPPED_PII_COLUMNS)
             pii_audit["pseudonymized_id_columns"] = list(PSEUDONYMIZED_ID_COLUMNS)
             pii_audit["date_shift_enabled"] = enable_date_shift
+            pii_audit["salt_source"] = privacy.salt_source
             pii_audit["salt_persisted_in_db"] = False
             pii_audit["small_cell_threshold"] = SMALL_CELL_THRESHOLD
             if not pii_audit["passed"]:
@@ -114,23 +153,25 @@ def run_pipeline(
 
             deltas = [info[3] for info in registry.values()]
             date_shift_proof = build_date_shift_proof(con, trackers, deltas, enable_date_shift)
+            quality_score = compute_data_quality_score(summaries, pii_audit, warnings_list)
             elapsed = time.perf_counter() - t0
 
-            persist_metadata_and_warnings(
+            persist_metadata(
                 con,
                 enable_date_shift=enable_date_shift,
                 elapsed=elapsed,
                 summaries=summaries,
                 pii_audit=pii_audit,
                 date_shift_proof=date_shift_proof,
-                warnings_list=warnings_list,
+                data_quality_score=quality_score,
             )
         finally:
             con.close()
 
         tmp_db.replace(db_path)
-        stale_history = db_path.parent / f"{db_path.name}.query_history.json"
-        stale_history.unlink(missing_ok=True)
+        for suffix in (".query_history.json", ".query_audit.jsonl"):
+            stale = db_path.parent / f"{db_path.name}{suffix}"
+            stale.unlink(missing_ok=True)
 
     norm_list = [
         {
@@ -155,4 +196,5 @@ def run_pipeline(
         privacy_audit=pii_audit,
         data_quality_warnings=warnings_list,
         date_shift_proof=date_shift_proof,
+        data_quality_score=quality_score,
     )

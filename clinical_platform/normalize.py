@@ -19,21 +19,31 @@ from clinical_platform.config import (
 from clinical_platform.ingest import QuarantineSink, TableSummary, iter_deduplicated_rows
 from clinical_platform.normalizers.dates import exact_age_years, parse_calendar_date
 from clinical_platform.normalizers.drugs import normalize_drug_name
-from clinical_platform.normalizers.units import normalize_observation_unit
+from clinical_platform.normalizers.units import normalize_observation_unit, sanitize_unit_label
 from clinical_platform.privacy import PrivacyEngine
 
 # raw_patient_id -> (pseudo_id, raw_birth_date, raw_death_date, delta_days)
 PatientRegistry = dict[str, tuple[str, date, date | None, int]]
 NormCounter = Counter[tuple[str, str, str, str]]
 
+_EPOCH = date(1970, 1, 1)
+
 
 @dataclass
 class RawCohortTrackers:
-    """Ephemeral unshifted trackers held in memory solely to verify date-shift invariance."""
+    """Ephemeral unshifted trackers held in memory solely to verify date-shift invariants."""
 
     t2d_patients: set[str] = field(default_factory=set)
     first_metformin: dict[str, tuple[date, int]] = field(default_factory=dict)
     hba1c_gt57_dates: dict[str, set[date]] = field(default_factory=lambda: defaultdict(set))
+    raw_birth_epoch_sum: int = 0
+    expected_shifted_birth_epoch_sum: int = 0
+    cond_interval_days_sum: int = 0
+    cond_age_sum: int = 0
+    med_interval_days_sum: int = 0
+    med_age_sum: int = 0
+    obs_interval_days_sum: int = 0
+    obs_age_sum: int = 0
 
 
 def _safe_float(raw: str | None) -> float | None:
@@ -54,12 +64,19 @@ def _safe_int(raw: str | None) -> int | None:
         return None
 
 
-def _collect_pii_probes(row: list[str], col: dict[str, int], probes: dict[str, set[str]]) -> None:
-    if len(probes["raw_patient_id"]) >= 100:
+def _record_missing(summary: TableSummary, col_name: str, raw_val: str | None) -> None:
+    if raw_val is None or not raw_val.strip():
+        summary.missing_by_column[col_name] = summary.missing_by_column.get(col_name, 0) + 1
+
+
+def _collect_patient_pii_probes(row: list[str], col: dict[str, int], probes: dict[str, set[str]]) -> None:
+    if len(probes["raw_patient_id"]) >= 250:
         return
     for key, col_name in (
         ("raw_patient_id", "Id"),
         ("ssn", "SSN"),
+        ("drivers", "DRIVERS"),
+        ("passport", "PASSPORT"),
         ("first_name", "FIRST"),
         ("last_name", "LAST"),
         ("address", "ADDRESS"),
@@ -67,6 +84,14 @@ def _collect_pii_probes(row: list[str], col: dict[str, int], probes: dict[str, s
         idx = col.get(col_name)
         if idx is not None and row[idx].strip():
             probes[key].add(row[idx].strip())
+
+
+def _collect_id_probe(probes: dict[str, set[str]], key: str, raw_val: str, limit: int = 100) -> None:
+    bucket = probes.get(key)
+    if bucket is not None and len(bucket) < limit:
+        cleaned = raw_val.strip()
+        if cleaned:
+            bucket.add(cleaned)
 
 
 def normalize_patients(
@@ -77,9 +102,11 @@ def normalize_patients(
     quarantine: QuarantineSink,
     norm_counts: NormCounter,
     pii_probes: dict[str, set[str]],
+    trackers: RawCohortTrackers,
 ) -> PatientRegistry:
     """Clean, validate, de-identify, and date-shift patients.csv."""
     registry: PatientRegistry = {}
+    summary = summaries["patients"]
     col, rows = iter_deduplicated_rows(src_csv, "patients", summaries, quarantine)
     stripped_present = [c for c in STRIPPED_PII_COLUMNS if c in col]
 
@@ -104,7 +131,7 @@ def normalize_patients(
         )
 
         for row_num, row in rows:
-            _collect_pii_probes(row, col, pii_probes)
+            _collect_patient_pii_probes(row, col, pii_probes)
             raw_pid = row[idx_id].strip()
             if not raw_pid:
                 quarantine.record("patients", row_num, row, "MISSING_PATIENT_ID", "Patient Id is blank")
@@ -145,6 +172,14 @@ def normalize_patients(
                 )
                 continue
 
+            _record_missing(summary, "DEATHDATE", row[idx_death])
+            if idx_gender is not None:
+                _record_missing(summary, "GENDER", row[idx_gender])
+            if idx_exp is not None:
+                _record_missing(summary, "HEALTHCARE_EXPENSES", row[idx_exp])
+            if idx_cov is not None:
+                _record_missing(summary, "HEALTHCARE_COVERAGE", row[idx_cov])
+
             if death_res.value is None:
                 norm_counts[
                     ("patients", "blank_deathdate_to_null", "standardized_null", "Blank DEATHDATE standardized to NULL (living patient)")
@@ -157,6 +192,10 @@ def normalize_patients(
 
             shifted_birth = privacy.shift_date(birth_res.value, delta)
             shifted_death = privacy.shift_date(death_res.value, delta)
+            assert shifted_birth is not None
+            trackers.raw_birth_epoch_sum += (birth_res.value - _EPOCH).days
+            trackers.expected_shifted_birth_epoch_sum += (shifted_birth - _EPOCH).days
+
             gender = row[idx_gender].strip().upper() if idx_gender is not None else ""
             exp_val = _safe_float(row[idx_exp]) if idx_exp is not None else None
             cov_val = _safe_float(row[idx_cov]) if idx_cov is not None else None
@@ -164,16 +203,16 @@ def normalize_patients(
             writer.writerow(
                 [
                     pseudo_pid,
-                    shifted_birth.isoformat() if shifted_birth else "",
+                    shifted_birth.isoformat(),
                     shifted_death.isoformat() if shifted_death else "",
                     gender,
                     "" if exp_val is None else exp_val,
                     "" if cov_val is None else cov_val,
                 ]
             )
-            summaries["patients"].rows_admitted += 1
+            summary.rows_admitted += 1
 
-    admitted = summaries["patients"].rows_admitted
+    admitted = summary.rows_admitted
     if admitted > 0:
         norm_counts[
             (
@@ -213,8 +252,10 @@ def normalize_conditions(
     quarantine: QuarantineSink,
     norm_counts: NormCounter,
     trackers: RawCohortTrackers,
+    pii_probes: dict[str, set[str]],
 ) -> None:
     """Clean, validate, pseudonymize, and date-shift conditions.csv."""
+    summary = summaries["conditions"]
     col, rows = iter_deduplicated_rows(src_csv, "conditions", summaries, quarantine)
     idx_start, idx_stop = col["START"], col["STOP"]
     idx_pat, idx_enc = col["PATIENT"], col["ENCOUNTER"]
@@ -230,6 +271,7 @@ def normalize_conditions(
         )
 
         for row_num, row in rows:
+            _collect_id_probe(pii_probes, "raw_encounter_id", row[idx_enc])
             raw_pid, code, desc = row[idx_pat].strip(), row[idx_code].strip(), row[idx_desc].strip()
             if not raw_pid or not code:
                 quarantine.record("conditions", row_num, row, "MISSING_REQUIRED_FIELD", "Condition missing PATIENT or CODE")
@@ -265,6 +307,10 @@ def normalize_conditions(
                 )
                 continue
 
+            _record_missing(summary, "STOP", row[idx_stop])
+            _record_missing(summary, "ENCOUNTER", row[idx_enc])
+            _record_missing(summary, "DESCRIPTION", row[idx_desc])
+
             effective_stop = stop_res.value
             quality_flag = ""
             if effective_stop is not None and effective_stop < start_res.value:
@@ -297,6 +343,9 @@ def normalize_conditions(
             shifted_start = privacy.shift_date(start_res.value, delta)
             shifted_stop = privacy.shift_date(effective_stop, delta)
 
+            trackers.cond_interval_days_sum += (start_res.value - birth_d).days
+            trackers.cond_age_sum += age_years
+
             writer.writerow(
                 [
                     pseudo_pid,
@@ -311,7 +360,7 @@ def normalize_conditions(
             )
             if code == T2D_SNOMED_CODE:
                 trackers.t2d_patients.add(raw_pid)
-            summaries["conditions"].rows_admitted += 1
+            summary.rows_admitted += 1
 
 
 def normalize_medications(
@@ -323,8 +372,10 @@ def normalize_medications(
     quarantine: QuarantineSink,
     norm_counts: NormCounter,
     trackers: RawCohortTrackers,
+    pii_probes: dict[str, set[str]],
 ) -> None:
     """Clean, validate, generic-normalize, pseudonymize, and date-shift medications.csv."""
+    summary = summaries["medications"]
     col, rows = iter_deduplicated_rows(src_csv, "medications", summaries, quarantine)
     idx_start, idx_stop = col["START"], col["STOP"]
     idx_pat, idx_payer, idx_enc = col["PATIENT"], col["PAYER"], col["ENCOUNTER"]
@@ -343,6 +394,8 @@ def normalize_medications(
         )
 
         for row_num, row in rows:
+            _collect_id_probe(pii_probes, "raw_encounter_id", row[idx_enc])
+            _collect_id_probe(pii_probes, "raw_payer_id", row[idx_payer])
             raw_pid, code, desc = row[idx_pat].strip(), row[idx_code].strip(), row[idx_desc].strip()
             if not raw_pid or not code or not desc:
                 quarantine.record("medications", row_num, row, "MISSING_REQUIRED_FIELD", "Medication missing PATIENT, CODE, or DESCRIPTION")
@@ -378,6 +431,18 @@ def normalize_medications(
                     "medications", row_num, row, "EVENT_AFTER_DEATH", "Medication START is more than 1 day after DEATHDATE", context=f"code={code}"
                 )
                 continue
+
+            _record_missing(summary, "STOP", row[idx_stop])
+            _record_missing(summary, "ENCOUNTER", row[idx_enc])
+            _record_missing(summary, "PAYER", row[idx_payer])
+            if idx_rcode is not None:
+                _record_missing(summary, "REASONCODE", row[idx_rcode])
+            if idx_rdesc is not None:
+                _record_missing(summary, "REASONDESCRIPTION", row[idx_rdesc])
+            if idx_disp is not None:
+                _record_missing(summary, "DISPENSES", row[idx_disp])
+            if idx_tcost is not None:
+                _record_missing(summary, "TOTALCOST", row[idx_tcost])
 
             effective_stop = stop_res.value
             quality_flag = ""
@@ -428,6 +493,9 @@ def normalize_medications(
             disp_val = _safe_int(row[idx_disp]) if idx_disp is not None else None
             tcost_val = _safe_float(row[idx_tcost]) if idx_tcost is not None else None
 
+            trackers.med_interval_days_sum += (start_res.value - birth_d).days
+            trackers.med_age_sum += age_years
+
             writer.writerow(
                 [
                     pseudo_pid, pseudo_enc or "", pseudo_payer or "",
@@ -443,7 +511,7 @@ def normalize_medications(
                 prev = trackers.first_metformin.get(raw_pid)
                 if prev is None or start_res.value < prev[0]:
                     trackers.first_metformin[raw_pid] = (start_res.value, age_years)
-            summaries["medications"].rows_admitted += 1
+            summary.rows_admitted += 1
 
 
 def normalize_observations(
@@ -455,8 +523,10 @@ def normalize_observations(
     quarantine: QuarantineSink,
     norm_counts: NormCounter,
     trackers: RawCohortTrackers,
+    pii_probes: dict[str, set[str]],
 ) -> None:
     """Clean, validate, unit-normalize, pseudonymize, and date-shift observations.csv."""
+    summary = summaries["observations"]
     col, rows = iter_deduplicated_rows(src_csv, "observations", summaries, quarantine)
     idx_date, idx_pat, idx_enc = col["DATE"], col["PATIENT"], col["ENCOUNTER"]
     idx_code, idx_desc = col["CODE"], col["DESCRIPTION"]
@@ -474,6 +544,7 @@ def normalize_observations(
         )
 
         for row_num, row in rows:
+            _collect_id_probe(pii_probes, "raw_encounter_id", row[idx_enc])
             raw_pid, code, desc = row[idx_pat].strip(), row[idx_code].strip(), row[idx_desc].strip()
             if not raw_pid or not code:
                 quarantine.record("observations", row_num, row, "MISSING_REQUIRED_FIELD", "Observation missing PATIENT or CODE")
@@ -516,9 +587,13 @@ def normalize_observations(
                     row,
                     unit_res.error_code or "INVALID_OBSERVATION",
                     unit_res.reason or "Observation failed value/unit validation",
-                    context=f"code={code}, raw_unit={row[idx_unit].strip()[:24]}",
+                    context=f"code={code}, raw_unit={sanitize_unit_label(row[idx_unit])}",
                 )
                 continue
+
+            _record_missing(summary, "ENCOUNTER", row[idx_enc])
+            _record_missing(summary, "UNITS", row[idx_unit])
+            _record_missing(summary, "TYPE", row[idx_type])
 
             if dt_res.was_timestamp:
                 norm_counts[("observations", "obs_timestamp_to_calendar_date", "normalized", "Normalized ISO UTC observation timestamp to YYYY-MM-DD")] += 1
@@ -534,6 +609,9 @@ def normalize_observations(
             age_years = exact_age_years(birth_d, dt_res.value)
             pseudo_enc = privacy.pseudonymize("encounter", row[idx_enc])
             shifted_dt = privacy.shift_date(dt_res.value, delta)
+
+            trackers.obs_interval_days_sum += (dt_res.value - birth_d).days
+            trackers.obs_age_sum += age_years
 
             writer.writerow(
                 [
@@ -552,4 +630,4 @@ def normalize_observations(
                 and unit_res.numeric_value > HBA1C_THRESHOLD_PCT
             ):
                 trackers.hba1c_gt57_dates[raw_pid].add(dt_res.value)
-            summaries["observations"].rows_admitted += 1
+            summary.rows_admitted += 1

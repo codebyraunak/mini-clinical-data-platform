@@ -10,6 +10,7 @@ Guarantees one canonical unit per LOINC lab test:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Callable
 
@@ -206,6 +207,19 @@ GLOBAL_UNIT_ALIASES: dict[str, str] = {
 }
 
 
+_SAFE_UNIT_TOKEN_RE = re.compile(r"^[A-Za-z0-9/%{}\[\]_.\-*^() ]{1,20}$")
+
+
+def sanitize_unit_label(raw_unit: str | None) -> str:
+    """Return a short safe UCUM-like unit label for logs, redacting arbitrary/unexpected text."""
+    cleaned = (raw_unit or "").strip()
+    if not cleaned:
+        return "<blank>"
+    if _SAFE_UNIT_TOKEN_RE.match(cleaned) and not re.search(r"\d{3}-\d{2}-\d{4}", cleaned):
+        return cleaned
+    return "<redacted>"
+
+
 @dataclass(frozen=True, slots=True)
 class UnitNormalizationResult:
     """Result of validating and normalizing an observation value and unit."""
@@ -235,6 +249,16 @@ def normalize_observation_unit(
             None, None, None, "rejected", "MISSING_OBS_VALUE", "Observation VALUE is blank"
         )
 
+    if kind not in ("", "numeric", "text"):
+        return UnitNormalizationResult(
+            None,
+            None,
+            None,
+            "rejected",
+            "INVALID_OBS_TYPE",
+            "Observation TYPE must be 'numeric' or 'text'",
+        )
+
     if kind == "text":
         return UnitNormalizationResult(
             numeric_value=None,
@@ -253,7 +277,7 @@ def normalize_observation_unit(
             None,
             "rejected",
             "NON_NUMERIC_VALUE",
-            f"Observation marked numeric has non-numeric VALUE ({val_str[:24]!r})",
+            "Observation marked numeric has non-numeric VALUE",
         )
 
     if not math.isfinite(numeric_val):
@@ -268,6 +292,7 @@ def normalize_observation_unit(
 
     rule = LOINC_UNIT_RULES.get(loinc_code)
     unit_key = unit_str.lower()
+    safe_unit = sanitize_unit_label(unit_str)
 
     if rule is not None:
         if not unit_str:
@@ -287,7 +312,7 @@ def normalize_observation_unit(
                 None,
                 "rejected",
                 "INCOMPATIBLE_LAB_UNIT",
-                f"Unit {unit_str!r} is incompatible with LOINC {loinc_code} (expected {rule.canonical_unit})",
+                f"Unit {safe_unit!r} is incompatible with LOINC {loinc_code} (expected {rule.canonical_unit})",
             )
         convert_fn, action = converter_entry
         converted = convert_fn(numeric_val)
@@ -333,7 +358,7 @@ def normalize_observation_unit(
                 None,
                 "rejected",
                 "INCOMPATIBLE_LAB_UNIT",
-                f"Unit {unit_str!r} conflicts with canonical unit {expected!r} for LOINC {loinc_code}",
+                f"Unit {safe_unit!r} conflicts with canonical unit {sanitize_unit_label(expected)!r} for LOINC {loinc_code}",
             )
 
     return UnitNormalizationResult(

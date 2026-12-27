@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="description" content="Mini Clinical Data Platform: clinical ETL, de-identification, and aggregate cohort queries." />
+  <meta name="description" content="Mini Clinical Data Platform: clinical ETL, de-identification, data quality monitoring, and aggregate cohort research console." />
   <meta name="color-scheme" content="light dark" />
-  <title>Mini Clinical Data Platform</title>
+  <title>Mini Clinical Data Platform — Research Console</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a6a73'/%3E%3Cpath d='M16 7v18M7 16h18' stroke='white' stroke-width='3.5' stroke-linecap='round'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -18,114 +18,214 @@
       <div class="masthead">
         <div>
           <h1>Mini Clinical Data Platform</h1>
-          <p class="subtitle">Clinical ETL, de-identified DuckDB store, and aggregate cohort API</p>
+          <p class="subtitle">Clinical ETL, de-identified DuckDB store, and aggregate cohort research console</p>
         </div>
-        <a class="btn" href="/docs" target="_blank" rel="noopener">API Docs ↗</a>
+        <div class="header-actions">
+          <button type="button" class="btn" id="btn-theme" aria-label="Toggle color theme">Theme: Auto</button>
+          <a class="btn" href="/api/v1/export/aggregate?format=json" download>Export JSON</a>
+          <a class="btn" href="/api/v1/export/aggregate?format=csv" download>Export CSV</a>
+          <a class="btn" href="/docs" target="_blank" rel="noopener">API Docs ↗</a>
+        </div>
       </div>
-      <div class="telemetry" aria-label="Pipeline stats">
+      <div class="telemetry" aria-label="Platform telemetry">
         <div><span class="k">Rows Read</span><strong id="tel-rows">—</strong></div>
         <div><span class="k">Quarantined / Flagged</span><strong id="tel-quar">—</strong></div>
-        <div><span class="k">PII Scan</span><strong id="tel-pii">—</strong></div>
+        <div><span class="k">Quality Score</span><strong id="tel-dq">—</strong></div>
+        <div><span class="k">PII Audit</span><strong id="tel-pii">—</strong></div>
         <div><span class="k">Date Shift</span><strong id="tel-shift">—</strong></div>
-        <div><span class="k">Min Cohort</span><strong id="tel-k">k ≥ 10</strong></div>
+        <div><span class="k">Privacy Floor</span><strong id="tel-k">k ≥ 10 (Persisted)</strong></div>
       </div>
     </div>
   </header>
 
   <main class="shell main-content">
-    <div class="tablist" role="tablist" aria-label="Views">
-      <button type="button" role="tab" id="tab-rq" aria-selected="true" tabindex="0">Research Question</button>
-      <button type="button" role="tab" id="tab-query" aria-selected="false" tabindex="-1">Cohort Query</button>
-      <button type="button" role="tab" id="tab-audit" aria-selected="false" tabindex="-1">Audit &amp; Tests</button>
+    <div class="tablist" role="tablist" aria-label="Research console sections">
+      <button type="button" role="tab" id="tab-overview" aria-selected="true" tabindex="0">Overview</button>
+      <button type="button" role="tab" id="tab-research" aria-selected="false" tabindex="-1">Clinical Research</button>
+      <button type="button" role="tab" id="tab-privacy" aria-selected="false" tabindex="-1">Privacy Center</button>
+      <button type="button" role="tab" id="tab-quality" aria-selected="false" tabindex="-1">Data Quality Center</button>
+      <button type="button" role="tab" id="tab-insights" aria-selected="false" tabindex="-1">Research Insights</button>
     </div>
 
     <div class="panel-stack">
-      <section role="tabpanel" id="panel-rq" aria-labelledby="tab-rq">
-        <div class="panel-inner two-col">
-          <article class="card">
-            <p class="eyebrow">Research question</p>
-            <blockquote class="quote" id="rq-text">Loading…</blockquote>
-            <div class="answer-box">
-              <div class="answer-num" id="rq-answer">—</div>
-              <div>
-                <strong>Qualifying patients</strong>
-                <p class="muted" id="rq-meta"></p>
-              </div>
-            </div>
-            <div class="proof-box" id="date-shift-proof"></div>
-          </article>
-
-          <article class="card">
-            <p class="eyebrow">Step-by-step</p>
-            <h2>Cohort Funnel</h2>
-            <div class="funnel" id="rq-funnel"></div>
-          </article>
-        </div>
-      </section>
-
-      <section role="tabpanel" id="panel-query" aria-labelledby="tab-query" hidden="until-found">
-        <div class="panel-inner two-col">
-          <article class="card">
-            <p class="eyebrow">Clinical filters</p>
-            <h2>Run Cohort Count</h2>
-            <p class="muted">Filter by diagnosis, generic drug name, or lab value. Query history is saved next to DuckDB and shared across restarts and CLI runs.</p>
-            <div class="btn-row" style="margin-block-end: 1rem;">
-              <button type="button" class="btn" id="btn-preset-rq">Headline question</button>
-              <button type="button" class="btn" id="btn-preset-empty">Unmatched code (&lt;10)</button>
-              <button type="button" class="btn" id="btn-clear">Clear</button>
-            </div>
-            <form id="cohort-form" class="form-grid">
-              <label>Diagnosis SNOMED<input id="f-snomed" placeholder="e.g. 44054006" autocomplete="off" /></label>
-              <label>Diagnosis Contains<input id="f-cond" placeholder="e.g. Diabetes" autocomplete="off" /></label>
-              <label>Generic Drug<input id="f-drug" placeholder="e.g. metformin" autocomplete="off" /></label>
-              <label>Min Age at 1st Start<input id="f-min-age" type="number" min="0" max="120" placeholder="e.g. 18" /></label>
-              <label>Lab LOINC<input id="f-loinc" placeholder="e.g. 4548-4" autocomplete="off" /></label>
-              <label>Lab Operator
-                <select id="f-op">
-                  <option value=">">&gt;</option>
-                  <option value=">=">&gt;=</option>
-                  <option value="<">&lt;</option>
-                  <option value="<=">&lt;=</option>
-                  <option value="=">=</option>
-                </select>
-              </label>
-              <label>Lab Value<input id="f-val" type="number" step="any" placeholder="e.g. 5.7" /></label>
-              <label>Timing vs 1st Drug
-                <select id="f-timing">
-                  <option value="any">Any date</option>
-                  <option value="after">Strictly later day (&gt;)</option>
-                  <option value="on_or_after">On or after (&gt;=)</option>
-                  <option value="before">Strictly before (&lt;)</option>
-                </select>
-              </label>
-              <div class="btn-row full-span">
-                <button type="submit" class="btn primary">Run Query</button>
-              </div>
-            </form>
-          </article>
-
-          <article class="card">
-            <p class="eyebrow">Output</p>
-            <h2>Result</h2>
-            <div class="outcome" id="query-result" aria-live="polite">
-              <strong>Ready</strong>
-              <p class="muted">Suppresses counts below 10 and blocks complement or differencing queries.</p>
-            </div>
-            <h3 style="margin: 1.15rem 0 0.5rem; font-size: 0.9rem;">Common codes (k ≥ 10)</h3>
-            <div class="chip-list" id="cat-chips"></div>
-          </article>
-        </div>
-      </section>
-
-      <section role="tabpanel" id="panel-audit" aria-labelledby="tab-audit" hidden="until-found">
+      <!-- View 1: Overview -->
+      <section role="tabpanel" id="panel-overview" aria-labelledby="tab-overview">
         <div class="panel-inner">
-          <div id="audit-warnings"></div>
+          <div class="kpi-grid" id="ov-kpis"></div>
+
+          <div class="two-col">
+            <article class="card">
+              <p class="eyebrow">Headline research question</p>
+              <blockquote class="quote" id="rq-text">Loading…</blockquote>
+              <div class="answer-box">
+                <div class="answer-num" id="rq-answer">—</div>
+                <div>
+                  <strong>Qualifying patients</strong>
+                  <p class="muted" id="rq-meta"></p>
+                </div>
+              </div>
+              <div class="proof-box" id="date-shift-proof"></div>
+            </article>
+
+            <article class="card">
+              <p class="eyebrow">Step-by-step attrition</p>
+              <h2>Cohort Funnel</h2>
+              <div class="funnel" id="rq-funnel"></div>
+            </article>
+          </div>
+
+          <div class="two-col">
+            <article class="card">
+              <p class="eyebrow">Documented calculation</p>
+              <h2>Data Quality Score</h2>
+              <div class="score-layout">
+                <div class="score-ring-wrap" id="ov-score-ring"></div>
+                <div class="score-bars" id="ov-score-bars"></div>
+              </div>
+              <div class="formula-note" id="ov-score-formula"></div>
+            </article>
+
+            <article class="card">
+              <p class="eyebrow">Quick exploration</p>
+              <h2>Example Research Questions</h2>
+              <p class="muted" style="margin-block-end: 0.85rem;">Load a clinical cohort definition directly into the Clinical Research query builder.</p>
+              <div class="example-grid" id="ov-examples"></div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Clinical Research -->
+      <section role="tabpanel" id="panel-research" aria-labelledby="tab-research" hidden="until-found">
+        <div class="panel-inner">
+          <div class="two-col">
+            <article class="card">
+              <p class="eyebrow">Clinical filters only (extra fields forbidden)</p>
+              <h2>Cohort Builder</h2>
+              <p class="muted" style="margin-block-end: 0.75rem;">Filter by diagnosis, normalized generic medication, or canonical lab threshold. Query history persists beside DuckDB across restarts and CLI runs.</p>
+              <div class="filter-preview" id="filter-preview" aria-live="polite">Active query: All admitted patients</div>
+              <div class="btn-row" style="margin-block-end: 0.9rem;">
+                <button type="button" class="btn" id="btn-preset-rq">Headline question</button>
+                <button type="button" class="btn" id="btn-preset-empty">Unmatched code (&lt;10)</button>
+                <button type="button" class="btn" id="btn-clear">Clear</button>
+              </div>
+              <form id="cohort-form" class="form-grid">
+                <label>Diagnosis SNOMED<input id="f-snomed" maxlength="64" placeholder="e.g. 44054006" autocomplete="off" /></label>
+                <label>Diagnosis Contains<input id="f-cond" maxlength="120" placeholder="e.g. Diabetes" autocomplete="off" /></label>
+                <label>Generic Drug<input id="f-drug" maxlength="120" placeholder="e.g. metformin" autocomplete="off" /></label>
+                <label>Min Age at 1st Start<input id="f-min-age" type="number" min="0" max="130" placeholder="e.g. 18" /></label>
+                <label>Max Age at 1st Start<input id="f-max-age" type="number" min="0" max="130" placeholder="optional" /></label>
+                <label>Lab LOINC<input id="f-loinc" maxlength="64" placeholder="e.g. 4548-4" autocomplete="off" /></label>
+                <label>Lab Operator
+                  <select id="f-op">
+                    <option value=">">&gt;</option>
+                    <option value=">=">&gt;=</option>
+                    <option value="<">&lt;</option>
+                    <option value="<=">&lt;=</option>
+                    <option value="=">=</option>
+                  </select>
+                </label>
+                <label>Lab Value<input id="f-val" type="number" step="any" placeholder="e.g. 5.7" /></label>
+                <label>Timing vs 1st Drug
+                  <select id="f-timing">
+                    <option value="any">Any date</option>
+                    <option value="after">After (&gt;)</option>
+                    <option value="on_or_after">On / after (&gt;=)</option>
+                    <option value="before">Before (&lt;)</option>
+                  </select>
+                </label>
+                <div class="btn-row full-span">
+                  <button type="submit" class="btn primary">Run Aggregate Query</button>
+                </div>
+              </form>
+            </article>
+
+            <article class="card">
+              <p class="eyebrow">Aggregate-only output</p>
+              <h2>Query Result &amp; Privacy Decision</h2>
+              <div class="outcome" id="query-result" aria-live="polite">
+                <strong>Ready</strong>
+                <p class="muted">Returns aggregate patient counts when k ≥ 10 and safe against complement and differencing checks.</p>
+              </div>
+              <h3 style="margin: 1.15rem 0 0.45rem;">Catalog Shortcuts (k ≥ 10 only)</h3>
+              <p class="muted" style="margin-block-end: 0.55rem;">Click any diagnosis, generic drug, or lab to populate the filter form.</p>
+              <div class="chip-list" id="cat-chips"></div>
+            </article>
+          </div>
 
           <article class="card">
             <div class="row-between">
               <div>
-                <p class="eyebrow">Synthetic fixtures</p>
-                <h2>Bad-Input &amp; Privacy Tests (7 scenarios)</h2>
+                <p class="eyebrow">Side-by-side cohort check</p>
+                <h2>Cohort Comparison (Privacy-Guarded)</h2>
+              </div>
+              <button type="button" class="btn" id="btn-compare-preset">Load T2D vs Hypertension Example</button>
+            </div>
+            <p class="muted" style="margin-block-end: 0.85rem;">Both cohorts run through the same persisted global privacy firewall. Unguarded overlap or difference counts are omitted.</p>
+            <form id="compare-form" class="two-col">
+              <div class="form-grid">
+                <label class="full-span">Cohort A Label<input id="cmp-la" value="Type 2 Diabetes" maxlength="80" /></label>
+                <label>Diagnosis SNOMED<input id="cmp-a-dx" value="44054006" maxlength="64" /></label>
+                <label>Generic Drug<input id="cmp-a-drug" placeholder="optional" maxlength="120" /></label>
+              </div>
+              <div class="form-grid">
+                <label class="full-span">Cohort B Label<input id="cmp-lb" value="Hypertension" maxlength="80" /></label>
+                <label>Diagnosis SNOMED<input id="cmp-b-dx" value="59621000" maxlength="64" /></label>
+                <label>Generic Drug<input id="cmp-b-drug" placeholder="optional" maxlength="120" /></label>
+              </div>
+              <div class="btn-row full-span">
+                <button type="submit" class="btn primary">Compare Cohorts</button>
+              </div>
+            </form>
+            <div id="compare-output" aria-live="polite"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- View 3: Privacy Center -->
+      <section role="tabpanel" id="panel-privacy" aria-labelledby="tab-privacy" hidden="until-found">
+        <div class="panel-inner">
+          <div class="kpi-grid" id="priv-kpis"></div>
+
+          <div class="two-col">
+            <article class="card">
+              <p class="eyebrow">De-identification &amp; verification</p>
+              <h2>PII Audit &amp; Date-Shift Invariance</h2>
+              <ul class="check-list" id="priv-checks"></ul>
+              <p class="muted" style="margin-block-start: 0.85rem;" id="priv-stripped-cols"></p>
+            </article>
+
+            <article class="card">
+              <p class="eyebrow">Query disclosure controls</p>
+              <h2>Persisted Global Firewall &amp; Limits</h2>
+              <ul class="check-list" id="priv-guardrails"></ul>
+              <div class="info-note" style="margin-block-start: 0.85rem;" id="priv-limits"></div>
+            </article>
+          </div>
+
+          <article class="card">
+            <div class="row-between">
+              <div>
+                <p class="eyebrow">Persisted non-PII query log</p>
+                <h2>Blocked Query Attempts &amp; Audit History</h2>
+              </div>
+              <button type="button" class="btn" id="btn-refresh-audit">Refresh Audit Log</button>
+            </div>
+            <div class="chip-list" id="priv-blocked-pills" style="margin-block-end: 0.85rem;"></div>
+            <div tabindex="0" role="region" aria-labelledby="cap-qaudit" class="table-wrap">
+              <table>
+                <caption id="cap-qaudit">Recent Aggregate Query Audit Events (Zero PII or Suppressed Counts)</caption>
+                <thead><tr><th>Timestamp (UTC)</th><th>Source</th><th>Status</th><th class="num">Disclosed</th><th>Filter Summary</th></tr></thead>
+                <tbody id="tbl-qaudit"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="row-between">
+              <div>
+                <p class="eyebrow">Isolated synthetic fixtures only</p>
+                <h2>Adversarial Bad-Input &amp; Privacy Tests (7 scenarios)</h2>
               </div>
               <div class="btn-row">
                 <span id="break-summary"></span>
@@ -134,25 +234,117 @@
             </div>
             <div class="break-grid" id="break-scenarios"></div>
           </article>
+        </div>
+      </section>
+
+      <!-- View 4: Data Quality Center -->
+      <section role="tabpanel" id="panel-quality" aria-labelledby="tab-quality" hidden="until-found">
+        <div class="panel-inner">
+          <div id="dq-warnings"></div>
 
           <article class="card">
-            <p class="eyebrow">ETL audit</p>
-            <h2>Table Counts &amp; Normalization Rules</h2>
-            <div tabindex="0" role="region" aria-labelledby="cap-ing" class="table-wrap" style="margin-block-end: 1rem;">
+            <p class="eyebrow">Transparent quality metrics</p>
+            <h2>Data Quality Score Breakdown</h2>
+            <div class="score-layout">
+              <div class="score-ring-wrap" id="dq-score-ring"></div>
+              <div class="score-bars" id="dq-score-bars"></div>
+            </div>
+            <div class="formula-note" id="dq-score-formula"></div>
+          </article>
+
+          <article class="card">
+            <p class="eyebrow">Ingestion &amp; repair</p>
+            <h2>Table Counts, Quarantine &amp; Flagged Rows</h2>
+            <div tabindex="0" role="region" aria-labelledby="cap-ing" class="table-wrap">
               <table>
-                <caption id="cap-ing">Ingestion, Quarantine &amp; Flagged Rows</caption>
-                <thead><tr><th>Table</th><th class="num">Read</th><th class="num">Admitted</th><th class="num">Quarantined</th><th class="num">Flagged</th><th>Rules</th></tr></thead>
+                <caption id="cap-ing">Per-Table Ingestion, Rejected (Quarantined), and Repaired (Flagged) Rows</caption>
+                <thead><tr><th>Table</th><th class="num">Read</th><th class="num">Admitted</th><th class="num">Quarantined</th><th class="num">Flagged</th><th>Rule Breakdown</th></tr></thead>
                 <tbody id="tbl-ing"></tbody>
               </table>
             </div>
+          </article>
+
+          <div class="two-col">
+            <article class="card">
+              <p class="eyebrow">Completeness</p>
+              <h2>Missing Values (Non-PII Columns)</h2>
+              <div tabindex="0" role="region" aria-labelledby="cap-miss" class="table-wrap">
+                <table>
+                  <caption id="cap-miss">Blank Optional or Clinical Fields Standardized to NULL</caption>
+                  <thead><tr><th>Table</th><th>Column</th><th class="num">Missing</th><th class="num">Share</th></tr></thead>
+                  <tbody id="tbl-miss"></tbody>
+                </table>
+              </div>
+            </article>
+
+            <article class="card">
+              <p class="eyebrow">Clinical standardization</p>
+              <h2>Canonical Lab Units (Top LOINCs)</h2>
+              <div tabindex="0" role="region" aria-labelledby="cap-units" class="table-wrap">
+                <table>
+                  <caption id="cap-units">Single Canonical Unit Enforcement Across Numeric Labs</caption>
+                  <thead><tr><th>LOINC</th><th>Lab</th><th>Unit</th><th class="num">Units</th><th class="num">Patients</th></tr></thead>
+                  <tbody id="tbl-units"></tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+
+          <article class="card">
+            <p class="eyebrow">Per-rule traceability</p>
+            <h2>Normalization &amp; Privacy Rules Applied</h2>
             <div tabindex="0" role="region" aria-labelledby="cap-norm" class="table-wrap">
               <table>
-                <caption id="cap-norm">Normalization &amp; Privacy Rules Applied</caption>
+                <caption id="cap-norm">Rows Affected per Normalization and Privacy Rule</caption>
                 <thead><tr><th>Table</th><th>Rule</th><th>Action</th><th class="num">Rows</th><th>Description</th></tr></thead>
                 <tbody id="tbl-norm"></tbody>
               </table>
             </div>
           </article>
+        </div>
+      </section>
+
+      <!-- View 5: Research Insights -->
+      <section role="tabpanel" id="panel-insights" aria-labelledby="tab-insights" hidden="until-found">
+        <div class="panel-inner">
+          <div class="info-note" id="ins-disclaimer">Loading insights…</div>
+
+          <div class="two-col">
+            <article class="card">
+              <p class="eyebrow">k ≥ 10 distinct patients</p>
+              <h2>Top Conditions Distribution</h2>
+              <div class="svg-chart-wrap" id="chart-conditions"></div>
+            </article>
+
+            <article class="card">
+              <p class="eyebrow">Normalized generic ingredients</p>
+              <h2>Top Medications Distribution</h2>
+              <div class="svg-chart-wrap" id="chart-medications"></div>
+            </article>
+          </div>
+
+          <div class="two-col">
+            <article class="card">
+              <div class="row-between">
+                <div>
+                  <p class="eyebrow">Safe binned histogram &amp; P10–P90 quantiles</p>
+                  <h2 id="lab-chart-title">Lab Value Distribution</h2>
+                </div>
+                <label class="visually-hidden" for="ins-lab-select">Select lab test</label>
+                <select id="ins-lab-select" class="inline-select"></select>
+              </div>
+              <p class="muted" id="lab-chart-meta" style="margin-block-end: 0.75rem;"></p>
+              <div class="svg-chart-wrap" id="chart-lab-hist"></div>
+              <div class="quantile-strip" id="lab-quantiles"></div>
+            </article>
+
+            <article class="card">
+              <p class="eyebrow">De-identified yearly activity (k ≥ 10 per year)</p>
+              <h2>Cohort Activity Trends</h2>
+              <p class="muted" style="margin-block-end: 0.75rem;">Distinct patients per shifted calendar year across observations, medications, and conditions.</p>
+              <div class="svg-chart-wrap" id="chart-trends"></div>
+            </article>
+          </div>
         </div>
       </section>
     </div>

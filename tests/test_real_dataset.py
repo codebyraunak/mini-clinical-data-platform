@@ -22,11 +22,19 @@ def test_real_dataset_date_shift_invariance_and_exact_answer(tmp_path: Path) -> 
 
     assert rep_u.privacy_audit["passed"] is True
     assert rep_s.privacy_audit["passed"] is True
+    assert rep_s.privacy_audit["schema_check_passed"] is True
+    assert rep_s.privacy_audit["regex_pattern_scan_passed"] is True
+    assert rep_s.privacy_audit["leaks_found"] == 0
     assert rep_s.date_shift_proof["enabled"] is True
     assert rep_s.date_shift_proof["invariance_verified"] is True
+    assert rep_s.date_shift_proof["birth_date_shift_verified"] is True
+    assert rep_s.date_shift_proof["intra_patient_intervals_preserved"] is True
+    assert rep_s.date_shift_proof["leap_year_age_preserved"] is True
     assert rep_s.date_shift_proof["patients_shifted_nonzero"] == 3539
     assert rep_s.date_shift_proof["unshifted_headline_answer"] == 66
     assert rep_s.date_shift_proof["shifted_headline_answer"] == 66
+    assert rep_s.data_quality_score["overall_score"] >= 95.0
+    assert rep_s.data_quality_score["grade"] == "A"
     assert rep_s.tables["medications"].rows_admitted == 371210
     assert rep_s.tables["medications"].rows_quarantined == 0
     assert rep_s.tables["medications"].rows_flagged == 70

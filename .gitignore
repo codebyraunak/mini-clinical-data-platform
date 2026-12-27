@@ -8,6 +8,8 @@ coherent-clinical-data-csv/
 *.duckdb.wal
 *.query_history.json
 *.query_history.lock
+*.query_audit.jsonl
+*.query_audit.lock
 .env
 .env.*
 

@@ -19,7 +19,7 @@ from clinical_platform.config import MAX_PLAUSIBLE_DATE, MIN_PLAUSIBLE_DATE
 
 _DATE_ONLY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _ISO_TS_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$"
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):?(\d{2}))?$"
 )
 
 
@@ -68,6 +68,15 @@ def parse_calendar_date(raw: str | None, *, required: bool = True) -> DateParseR
                 "Timestamp contains an out-of-range clock time",
                 was_timestamp=True,
             )
+        if ts_match.group(7) is not None:
+            tz_hour, tz_min = int(ts_match.group(8)), int(ts_match.group(9))
+            if tz_hour > 14 or tz_min > 59 or (tz_hour == 14 and tz_min > 0):
+                return DateParseResult(
+                    None,
+                    "INVALID_TIMESTAMP",
+                    "Timestamp contains an invalid UTC timezone offset",
+                    was_timestamp=True,
+                )
 
     try:
         parsed = date(year, month, day)

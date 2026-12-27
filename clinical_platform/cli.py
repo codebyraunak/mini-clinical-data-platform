@@ -62,15 +62,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 f"{s.rows_quarantined:>12,} {s.rows_flagged:>9,}  {r_str}"
             )
 
-        print("\n[2] Privacy, PII Audit & Date-Shift Invariance")
+        print("\n[2] Privacy, PII Audit, Data Quality & Date-Shift Invariance")
         pa = report.privacy_audit
         ds = report.date_shift_proof
+        dq = report.data_quality_score
         print(
             f"  PII Leak Scan  : {'PASSED' if pa['passed'] else 'FAILED'} "
-            f"({pa['probes_checked']} probes across {pa['tables_scanned']} tables, {pa['leaks_found']} leaks)"
+            f"({pa['probes_checked']} probes, schema={'OK' if pa.get('schema_check_passed') else 'FAIL'}, "
+            f"regex={'OK' if pa.get('regex_pattern_scan_passed') else 'FAIL'}, "
+            f"{pa['tables_scanned']} tables, {pa['leaks_found']} leaks)"
         )
         print(f"  Stripped PII   : {', '.join(pa['stripped_pii_columns'])}")
-        print(f"  Pseudonymized  : {', '.join(pa['pseudonymized_id_columns'])} (HMAC-SHA256, salt not stored)")
+        print(f"  Pseudonymized  : {', '.join(pa['pseudonymized_id_columns'])} (HMAC-SHA256, source={pa.get('salt_source')}, salt not stored)")
+        if dq:
+            print(f"  Quality Score  : {dq.get('overall_score')}/100 (Grade {dq.get('grade')})")
         print(
             f"  Date Shifting  : {'ENABLED' if ds.get('enabled') else 'DISABLED'} "
             f"({ds.get('patients_shifted_nonzero', 0):,}/{ds.get('patients_total', 0):,} patients shifted; "
@@ -79,7 +84,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         print(
             f"  Invariance     : {'VERIFIED' if ds.get('invariance_verified') else 'FAILED'} "
-            f"(unshifted={ds.get('unshifted_headline_answer')} == shifted={ds.get('shifted_headline_answer')})"
+            f"(unshifted={ds.get('unshifted_headline_answer')} == shifted={ds.get('shifted_headline_answer')}; "
+            f"intervals={'OK' if ds.get('intra_patient_intervals_preserved') else 'FAIL'}, "
+            f"ages={'OK' if ds.get('leap_year_age_preserved') else 'FAIL'})"
         )
         print(
             f"  Privacy Gate   : Persisted global history, small-cell k>={pa['small_cell_threshold']}, "
@@ -143,7 +150,7 @@ def _cmd_query(args: argparse.Namespace) -> int:
         if (args.loinc and args.lab_value is not None)
         else None
     )
-    res = engine.query_cohort(CohortQuery(diagnosis=dx, medication=med, lab=lab))
+    res = engine.query_cohort(CohortQuery(diagnosis=dx, medication=med, lab=lab), source="cli")
     print(json.dumps(res, indent=2))
     return 0 if res["allowed"] else 2
 

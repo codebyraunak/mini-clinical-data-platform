@@ -26,9 +26,14 @@ class TestDateNormalizer:
         "bad_date,expected_code",
         [
             ("2020-02-30", "INVALID_CALENDAR_DATE"),
+            ("1900-02-29", "INVALID_CALENDAR_DATE"),
+            ("2023-02-29", "INVALID_CALENDAR_DATE"),
             ("2021-13-01", "INVALID_CALENDAR_DATE"),
             ("not-a-date", "MALFORMED_DATE"),
             ("2020-05-01T25:00:00Z", "INVALID_TIMESTAMP"),
+            ("2020-05-01T10:00:00+25:00", "INVALID_TIMESTAMP"),
+            ("2020-05-01T10:00:00-14:30", "INVALID_TIMESTAMP"),
+            ("2020-05-01T10:00:00+05:99", "INVALID_TIMESTAMP"),
             ("1799-01-01", "IMPLAUSIBLE_DATE"),
             ("2099-01-01", "IMPLAUSIBLE_DATE"),
         ],
@@ -37,6 +42,11 @@ class TestDateNormalizer:
         res = parse_calendar_date(bad_date, required=True)
         assert res.value is None
         assert res.error_code == expected_code
+
+    def test_accepts_valid_leap_years_and_timezone_offsets(self) -> None:
+        assert parse_calendar_date("2000-02-29").value == date(2000, 2, 29)
+        assert parse_calendar_date("2024-02-29").value == date(2024, 2, 29)
+        assert parse_calendar_date("2020-05-01T23:30:00-05:00").value == date(2020, 5, 1)
 
     def test_exact_age_years_handles_exact_birthday_and_leap_year(self) -> None:
         assert exact_age_years(date(2000, 3, 1), date(2018, 2, 28)) == 17
@@ -95,6 +105,19 @@ class TestUnitNormalizer:
         bad_val = normalize_observation_unit("4548-4", "-3.0", "%", "numeric")
         assert bad_val.action == "rejected"
         assert bad_val.error_code == "IMPLAUSIBLE_LAB_VALUE"
+
+        bad_type = normalize_observation_unit("4548-4", "6.1", "%", "weird_type")
+        assert bad_type.action == "rejected"
+        assert bad_type.error_code == "INVALID_OBS_TYPE"
+
+    def test_sanitizes_unexpected_raw_unit_text_in_error_reason(self) -> None:
+        res = normalize_observation_unit("4548-4", "6.5", "999-00-1234", "numeric")
+        assert res.action == "rejected"
+        assert res.reason is not None and "999-00-1234" not in res.reason and "<redacted>" in res.reason
+
+        non_num = normalize_observation_unit("4548-4", "JohnDoeSecret", "%", "numeric")
+        assert non_num.action == "rejected"
+        assert non_num.reason is not None and "JohnDoeSecret" not in non_num.reason
 
     def test_multi_unit_coherent_labs_canonicalized(self) -> None:
         egfr = normalize_observation_unit("33914-3", "72.5", "mL/min", "numeric")

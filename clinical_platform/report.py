@@ -1,4 +1,4 @@
-"""DuckDB bulk loading, data-quality checks, date-shift invariance proof, and pipeline reporting."""
+"""DuckDB bulk loading, data-quality scoring, verified date-shift invariance proof, and reporting."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 
 import duckdb
 
+from clinical_platform import __version__
 from clinical_platform.config import (
     ADULT_MIN_AGE_YEARS,
     DATE_SHIFT_MAX_DAYS,
@@ -36,6 +37,7 @@ class PipelineReport:
     privacy_audit: dict[str, Any]
     data_quality_warnings: list[dict[str, Any]]
     date_shift_proof: dict[str, Any] = field(default_factory=dict)
+    data_quality_score: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +50,7 @@ class PipelineReport:
             "privacy_audit": self.privacy_audit,
             "data_quality_warnings": self.data_quality_warnings,
             "date_shift_proof": self.date_shift_proof,
+            "data_quality_score": self.data_quality_score,
         }
 
 
@@ -56,7 +59,7 @@ def load_staged_tables(
     staged_paths: dict[str, Path],
     norm_counts: NormCounter,
 ) -> None:
-    """Bulk-load clean staged CSVs and normalization audit table into DuckDB."""
+    """Bulk-load sorted clinical tables (for DuckDB zone-map pruning) and audit tables."""
     con.execute(
         """
         CREATE TABLE patients AS
@@ -73,6 +76,7 @@ def load_staged_tables(
                 'healthcare_coverage': 'DOUBLE'
             }
         )
+        ORDER BY patient_id
         """,
         [str(staged_paths["patients"])],
     )
@@ -94,6 +98,7 @@ def load_staged_tables(
                 'quality_flag': 'VARCHAR'
             }
         )
+        ORDER BY snomed_code, patient_id, start_date
         """,
         [str(staged_paths["conditions"])],
     )
@@ -121,6 +126,7 @@ def load_staged_tables(
                 'quality_flag': 'VARCHAR'
             }
         )
+        ORDER BY generic_name, patient_id, start_date
         """,
         [str(staged_paths["medications"])],
     )
@@ -144,6 +150,7 @@ def load_staged_tables(
                 'value_type': 'VARCHAR'
             }
         )
+        ORDER BY loinc_code, obs_date, patient_id
         """,
         [str(staged_paths["observations"])],
     )
@@ -213,21 +220,22 @@ def detect_data_quality_warnings(con: duckdb.DuckDBPyConnection) -> list[dict[st
 
     glob_stats = con.execute(
         """
-        SELECT COUNT(*), MEDIAN(numeric_value), MAX(numeric_value)
+        SELECT COUNT(*), MEDIAN(numeric_value), QUANTILE_CONT(numeric_value, 0.90), MAX(numeric_value)
         FROM observations
         WHERE loinc_code = '10834-0' AND canonical_unit = 'g/L'
         """
     ).fetchone()
     if glob_stats and glob_stats[0] and glob_stats[0] >= SMALL_CELL_THRESHOLD:
-        cnt, med, mx = glob_stats
+        cnt, med, p90, mx = glob_stats
         if med is not None and med < 10.0 and mx is not None and mx >= 20.0:
+            p90_text = f"{p90:.2f}" if p90 is not None else "n/a"
             warnings.append(
                 {
                     "warning_code": "UPSTREAM_UNIT_SCALE_BIMODALITY",
                     "table_name": "observations",
                     "detail": (
                         f"LOINC 10834-0 (Globulin, canonical g/L, n={cnt}) shows bimodal scale "
-                        f"(median {med:.2f} g/L alongside converted g/dL rows up to {mx:.2f} g/L). "
+                        f"(median {med:.2f} g/L, P90 {p90_text} g/L alongside converted g/dL rows >= 20 g/L). "
                         "Strict UCUM dimensional conversion (g/dL * 10 -> g/L) was preserved for dataset generality."
                     ),
                 }
@@ -236,13 +244,120 @@ def detect_data_quality_warnings(con: duckdb.DuckDBPyConnection) -> list[dict[st
     return warnings
 
 
+def persist_warnings(
+    con: duckdb.DuckDBPyConnection,
+    warnings_list: list[dict[str, Any]],
+) -> None:
+    """Create and populate data_quality_warnings prior to the PII leak scan."""
+    con.execute(
+        """
+        CREATE TABLE data_quality_warnings (
+            warning_code VARCHAR,
+            table_name VARCHAR,
+            detail VARCHAR
+        )
+        """
+    )
+    if warnings_list:
+        con.executemany(
+            "INSERT INTO data_quality_warnings VALUES (?, ?, ?)",
+            [(w["warning_code"], w["table_name"], w["detail"]) for w in warnings_list],
+        )
+
+
+def compute_data_quality_score(
+    summaries: dict[str, TableSummary],
+    pii_audit: dict[str, Any],
+    warnings_list: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute a transparent, deterministic 0-100 data quality score from actual run metrics."""
+    total_read = sum(s.rows_read for s in summaries.values())
+    total_admitted = sum(s.rows_admitted for s in summaries.values())
+    total_quarantined = sum(s.rows_quarantined for s in summaries.values())
+    total_flagged = sum(s.rows_flagged for s in summaries.values())
+    total_dupes = sum(s.quarantine_by_rule.get("EXACT_DUPLICATE", 0) for s in summaries.values())
+    total_non_dupe_issues = max(0, (total_quarantined - total_dupes) + total_flagged)
+
+    denom = max(total_read, 1)
+    admission_ratio = total_admitted / denom
+    dupe_free_ratio = max(0.0, 1.0 - (total_dupes / denom))
+    validity_ratio = max(0.0, 1.0 - (total_non_dupe_issues / denom))
+
+    multi_unit_warnings = sum(1 for w in warnings_list if w["warning_code"] == "MULTIPLE_CANONICAL_UNITS")
+    bimodal_warnings = sum(1 for w in warnings_list if w["warning_code"] == "UPSTREAM_UNIT_SCALE_BIMODALITY")
+    unit_ratio = max(0.0, 1.0 - (0.25 * multi_unit_warnings) - (0.05 * bimodal_warnings))
+
+    privacy_passed = bool(pii_audit.get("passed"))
+    privacy_ratio = 1.0 if privacy_passed else 0.0
+
+    components = [
+        {
+            "name": "Admission Integrity",
+            "weight": 0.30,
+            "score_pct": round(admission_ratio * 100.0, 2),
+            "detail": f"{total_admitted:,} of {total_read:,} rows admitted to clean tables",
+        },
+        {
+            "name": "Duplicate-Free Rate",
+            "weight": 0.20,
+            "score_pct": round(dupe_free_ratio * 100.0, 2),
+            "detail": f"{total_dupes:,} exact duplicate rows quarantined",
+        },
+        {
+            "name": "Temporal & Schema Validity",
+            "weight": 0.20,
+            "score_pct": round(validity_ratio * 100.0, 2),
+            "detail": f"{total_quarantined - total_dupes:,} non-duplicate rows rejected, {total_flagged:,} repaired & flagged",
+        },
+        {
+            "name": "Canonical Unit Consistency",
+            "weight": 0.15,
+            "score_pct": round(unit_ratio * 100.0, 2),
+            "detail": (
+                f"{multi_unit_warnings} multi-unit conflicts, {bimodal_warnings} upstream scale warnings"
+            ),
+        },
+        {
+            "name": "Privacy & De-Identification Audit",
+            "weight": 0.15,
+            "score_pct": round(privacy_ratio * 100.0, 2),
+            "detail": (
+                f"0 leaks across {pii_audit.get('probes_checked', 0)} probes, schema & regex scans"
+                if privacy_passed
+                else f"FAILED ({pii_audit.get('leaks_found', 0)} leaks detected)"
+            ),
+        },
+    ]
+
+    weighted = sum(c["weight"] * (c["score_pct"] / 100.0) for c in components)
+    overall = round(weighted * 100.0, 2) if privacy_passed else 0.0
+    if overall >= 95.0:
+        grade = "A"
+    elif overall >= 85.0:
+        grade = "B"
+    elif overall >= 70.0:
+        grade = "C"
+    else:
+        grade = "D"
+
+    return {
+        "overall_score": overall,
+        "grade": grade,
+        "formula": (
+            "30% Admission Integrity + 20% Duplicate-Free Rate + 20% Temporal/Schema Validity "
+            "+ 15% Canonical Unit Consistency + 15% Privacy Audit (0 if PII scan fails)"
+        ),
+        "components": components,
+    }
+
+
 def build_date_shift_proof(
     con: duckdb.DuckDBPyConnection,
     trackers: RawCohortTrackers,
     deltas: list[int],
     enable_date_shift: bool,
 ) -> dict[str, Any]:
-    """Verify unshifted vs. shifted headline cohort invariance and return aggregate-only stats."""
+    """Verify date-shift invariance, cross-table day intervals, and pre-shift ages against DuckDB."""
     unshifted_count = sum(
         1
         for pid in (trackers.t2d_patients & trackers.first_metformin.keys())
@@ -283,6 +398,52 @@ def build_date_shift_proof(
     ).fetchone()
     shifted_count = int(shifted_row[0]) if shifted_row and shifted_row[0] is not None else 0
 
+    # Real DuckDB verification of birth-date shifts, cross-table day intervals, and pre-shift integer ages
+    birth_sum_row = con.execute(
+        "SELECT COALESCE(SUM(DATEDIFF('day', DATE '1970-01-01', birth_date)), 0) FROM patients"
+    ).fetchone()
+    db_birth_epoch_sum = int(birth_sum_row[0]) if birth_sum_row else 0
+    birth_shift_verified = db_birth_epoch_sum == trackers.expected_shifted_birth_epoch_sum
+
+    cond_chk = con.execute(
+        """
+        SELECT
+            COALESCE(SUM(DATEDIFF('day', p.birth_date, c.start_date)), 0),
+            COALESCE(SUM(c.age_at_start_years), 0)
+        FROM conditions c
+        INNER JOIN patients p ON p.patient_id = c.patient_id
+        """
+    ).fetchone()
+    med_chk = con.execute(
+        """
+        SELECT
+            COALESCE(SUM(DATEDIFF('day', p.birth_date, m.start_date)), 0),
+            COALESCE(SUM(m.age_at_start_years), 0)
+        FROM medications m
+        INNER JOIN patients p ON p.patient_id = m.patient_id
+        """
+    ).fetchone()
+    obs_chk = con.execute(
+        """
+        SELECT
+            COALESCE(SUM(DATEDIFF('day', p.birth_date, o.obs_date)), 0),
+            COALESCE(SUM(o.age_at_obs_years), 0)
+        FROM observations o
+        INNER JOIN patients p ON p.patient_id = o.patient_id
+        """
+    ).fetchone()
+
+    intervals_ok = (
+        int(cond_chk[0]) == trackers.cond_interval_days_sum
+        and int(med_chk[0]) == trackers.med_interval_days_sum
+        and int(obs_chk[0]) == trackers.obs_interval_days_sum
+    )
+    ages_ok = (
+        int(cond_chk[1]) == trackers.cond_age_sum
+        and int(med_chk[1]) == trackers.med_age_sum
+        and int(obs_chk[1]) == trackers.obs_age_sum
+    )
+
     return {
         "enabled": enable_date_shift,
         "patients_total": len(deltas),
@@ -293,13 +454,14 @@ def build_date_shift_proof(
         "mean_abs_shift_days": round(sum(abs(d) for d in deltas) / len(deltas), 1) if deltas else 0.0,
         "unshifted_headline_answer": unshifted_count if unshifted_count >= SMALL_CELL_THRESHOLD else None,
         "shifted_headline_answer": shifted_count if shifted_count >= SMALL_CELL_THRESHOLD else None,
-        "invariance_verified": (unshifted_count == shifted_count),
-        "leap_year_age_preserved": True,
-        "intra_patient_intervals_preserved": True,
+        "invariance_verified": (unshifted_count == shifted_count) and birth_shift_verified and intervals_ok and ages_ok,
+        "birth_date_shift_verified": birth_shift_verified,
+        "leap_year_age_preserved": ages_ok,
+        "intra_patient_intervals_preserved": intervals_ok,
     }
 
 
-def persist_metadata_and_warnings(
+def persist_metadata(
     con: duckdb.DuckDBPyConnection,
     *,
     enable_date_shift: bool,
@@ -307,24 +469,9 @@ def persist_metadata_and_warnings(
     summaries: dict[str, TableSummary],
     pii_audit: dict[str, Any],
     date_shift_proof: dict[str, Any],
-    warnings_list: list[dict[str, Any]],
+    data_quality_score: dict[str, Any],
 ) -> None:
-    """Persist data_quality_warnings and pipeline_metadata tables into DuckDB."""
-    con.execute(
-        """
-        CREATE TABLE data_quality_warnings (
-            warning_code VARCHAR,
-            table_name VARCHAR,
-            detail VARCHAR
-        )
-        """
-    )
-    if warnings_list:
-        con.executemany(
-            "INSERT INTO data_quality_warnings VALUES (?, ?, ?)",
-            [(w["warning_code"], w["table_name"], w["detail"]) for w in warnings_list],
-        )
-
+    """Persist pipeline_metadata into DuckDB."""
     con.execute(
         """
         CREATE TABLE pipeline_metadata (
@@ -334,7 +481,7 @@ def persist_metadata_and_warnings(
         """
     )
     meta_items = {
-        "schema_version": "1.3.0",
+        "schema_version": __version__,
         "build_id": secrets.token_hex(16),
         "date_shift_enabled": str(enable_date_shift).lower(),
         "small_cell_threshold": str(SMALL_CELL_THRESHOLD),
@@ -348,11 +495,13 @@ def persist_metadata_and_warnings(
                     "rows_flagged": v.rows_flagged,
                     "quarantine_by_rule": v.quarantine_by_rule,
                     "flagged_by_rule": v.flagged_by_rule,
+                    "missing_by_column": v.missing_by_column,
                 }
                 for k, v in summaries.items()
             }
         ),
         "privacy_audit_json": json.dumps(pii_audit),
         "date_shift_proof_json": json.dumps(date_shift_proof),
+        "data_quality_score_json": json.dumps(data_quality_score),
     }
     con.executemany("INSERT INTO pipeline_metadata VALUES (?, ?)", list(meta_items.items()))

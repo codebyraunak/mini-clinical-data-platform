@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dumroo-clinical-data-platform"
-version = "1.0.0"
-description = "Mini Clinical Data Platform: quarantine-first ETL, normalization, de-identification, and privacy-preserving aggregate query API."
+version = "1.4.0"
+description = "Mini Clinical Data Platform: clinical ETL, normalization, de-identification, and aggregate-only query API."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
