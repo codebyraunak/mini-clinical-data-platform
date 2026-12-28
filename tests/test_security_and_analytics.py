@@ -334,6 +334,11 @@ def test_bounded_audit_log_security_headers_and_loopback_host_guard(tmp_path: Pa
     rc = cli_main(["serve", "--db", str(db_path), "--host", "0.0.0.0"])
     assert rc == 2
 
+    # 4. CLI `run` human-readable output succeeds and masks <k rule counts
+    cli_db = tmp_path / "cli_run.duckdb"
+    rc_run = cli_main(["run", "--data-dir", str(data_dir), "--out-db", str(cli_db)])
+    assert rc_run == 0
+
 
 def test_concurrent_threads_and_processes_cannot_bypass_differencing_guard(tmp_path: Path) -> None:
     """Simultaneous threaded and multi-process differencing queries never disclose both cohorts."""

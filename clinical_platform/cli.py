@@ -12,6 +12,7 @@ import uvicorn
 
 from clinical_platform.api import create_app
 from clinical_platform.break_tests import run_break_tests
+from clinical_platform.config import SMALL_CELL_THRESHOLD
 from clinical_platform.pipeline import run_pipeline
 from clinical_platform.query_engine import (
     ClinicalQueryEngine,
@@ -69,7 +70,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
         print("\n[1] Ingestion, Quarantine & Flag Summary")
         print(f"  {'Table':<14} {'Read':>10} {'Admitted':>10} {'Quarantined':>12} {'Flagged':>9}  Rule Counts")
-        k_floor = report.small_cell_threshold
+        k_floor = SMALL_CELL_THRESHOLD
         for tbl_name in ("patients", "conditions", "medications", "observations"):
             s = report.tables[tbl_name]
             parts = _format_rule_counts(s.quarantine_by_rule, "quarantined", k_floor)
