@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,6 +32,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         db_path or os.environ.get("CLINICAL_DB_PATH", "clinical.duckdb")
     ).resolve()
     engine = ClinicalQueryEngine(resolved_db)
+    break_tests_lock = threading.Lock()
 
     app = FastAPI(
         title="Mini Clinical Data Platform API",
@@ -43,6 +45,16 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     )
     app.state.query_engine = engine
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/api/") or request.url.path == "/health":
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.exception_handler(Exception)
     async def sanitized_exception_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -128,6 +140,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/v1/break-tests/run")
     def execute_break_tests() -> dict[str, Any]:
-        return run_break_tests()
+        with break_tests_lock:
+            return run_break_tests()
 
     return app

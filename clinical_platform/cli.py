@@ -50,12 +50,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"DuckDB Store: {report.output_db}")
         print(f"Elapsed     : {report.elapsed_seconds:.2f}s | Date Shifting: {report.date_shift_enabled}")
 
+        def _format_rule_counts(counts: dict[str, int], tag: str, k_floor: int) -> list[str]:
+            small = [name for name, cnt in counts.items() if 0 < cnt < k_floor]
+            suppressed = set(small)
+            hidden_sum = sum(counts[name] for name in small)
+            if small and 0 < hidden_sum < k_floor:
+                for cnt, name in sorted(
+                    ((c, n) for n, c in counts.items() if n not in suppressed and c > 0)
+                ):
+                    suppressed.add(name)
+                    hidden_sum += cnt
+                    if hidden_sum >= k_floor:
+                        break
+            return [
+                f"{name}={'suppressed' if name in suppressed else cnt} ({tag})"
+                for name, cnt in sorted(counts.items())
+            ]
+
         print("\n[1] Ingestion, Quarantine & Flag Summary")
         print(f"  {'Table':<14} {'Read':>10} {'Admitted':>10} {'Quarantined':>12} {'Flagged':>9}  Rule Counts")
+        k_floor = report.small_cell_threshold
         for tbl_name in ("patients", "conditions", "medications", "observations"):
             s = report.tables[tbl_name]
-            parts = [f"{k}={v} (quarantined)" for k, v in sorted(s.quarantine_by_rule.items())]
-            parts += [f"{k}={v} (flagged)" for k, v in sorted(s.flagged_by_rule.items())]
+            parts = _format_rule_counts(s.quarantine_by_rule, "quarantined", k_floor)
+            parts += _format_rule_counts(s.flagged_by_rule, "flagged", k_floor)
             r_str = ", ".join(parts) or "none"
             print(
                 f"  {tbl_name:<14} {s.rows_read:>10,} {s.rows_admitted:>10,} "
@@ -113,6 +131,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"         {sc['pipeline_response']}")
 
     if args.serve:
+        if not _validate_bind_host(args.host, getattr(args, "allow_non_local", False)):
+            return 2
         print(f"\nStarting local Query API & Console on http://{args.host}:{args.port} ...")
         uvicorn.run(create_app(args.out_db), host=args.host, port=args.port)
 
@@ -176,7 +196,23 @@ def _cmd_break_tests(args: argparse.Namespace) -> int:
     return 0 if report["all_passed"] else 1
 
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_bind_host(host: str, allow_non_local: bool) -> bool:
+    if host.strip().lower() in _LOOPBACK_HOSTS or allow_non_local:
+        return True
+    print(
+        f"Error: refusing to bind unauthenticated API server to non-loopback host '{host}'. "
+        "Use 127.0.0.1 (default) or pass --allow-non-local if behind an authenticated reverse proxy.",
+        file=sys.stderr,
+    )
+    return False
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
+    if not _validate_bind_host(args.host, getattr(args, "allow_non_local", False)):
+        return 2
     db = Path(args.db)
     if not db.is_file():
         print(f"Error: database not found at {db}. Run `python -m clinical_platform run --data-dir <folder>` first.", file=sys.stderr)
@@ -198,7 +234,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-date-shift", action="store_true", help="Disable per-patient date shifting")
     p_run.add_argument("--with-break-tests", action="store_true", help="Also run all 7 synthetic bad-input tests")
     p_run.add_argument("--serve", action="store_true", help="Start local Query API & Console after pipeline finishes")
-    p_run.add_argument("--host", default="127.0.0.1", help="Bind host for --serve (default: 127.0.0.1)")
+    p_run.add_argument("--host", default="127.0.0.1", help="Bind host for --serve (loopback only unless --allow-non-local)")
+    p_run.add_argument("--allow-non-local", action="store_true", help="Explicitly allow binding outside loopback")
     p_run.add_argument("--port", type=int, default=8000, help="Bind port for --serve (default: 8000)")
     p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON report")
     p_run.set_defaults(func=_cmd_run)
@@ -228,7 +265,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_srv = sub.add_parser("serve", help="Start the local FastAPI Query API and Console on 127.0.0.1.")
     p_srv.add_argument("--db", default="clinical.duckdb", help="Path to cleaned DuckDB database")
-    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind host (loopback only unless --allow-non-local)")
+    p_srv.add_argument("--allow-non-local", action="store_true", help="Explicitly allow binding outside loopback")
     p_srv.add_argument("--port", type=int, default=8000)
     p_srv.set_defaults(func=_cmd_serve)
 

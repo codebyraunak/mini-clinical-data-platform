@@ -350,6 +350,44 @@ function buildPayload() {
   return p;
 }
 
+function formatApiError(data, fallback = "Validation error") {
+  if (!data) return fallback;
+  if (typeof data.message === "string" && data.message) return data.message;
+  if (typeof data.detail === "string" && data.detail) return data.detail;
+  if (Array.isArray(data.detail) && data.detail.length) {
+    return data.detail
+      .map((item) => {
+        const loc = Array.isArray(item.loc) ? item.loc.slice(1).join(".") : "";
+        return loc ? `${loc}: ${item.msg}` : item.msg || String(item);
+      })
+      .join("; ");
+  }
+  return fallback;
+}
+
+async function fetchJson(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const errBody = await resp.json();
+      msg = formatApiError(errBody, msg);
+    } catch {}
+    throw new Error(`${url}: ${msg}`);
+  }
+  return resp.json();
+}
+
+const INITIAL_BREAK_SCENARIOS = [
+  { title: "1. Incompatible Lab Unit & IFCC Conversion", attack_injected: "Injects HbA1c in mg/dL (quarantined) alongside IFCC mmol/mol (converted to % NGSP)." },
+  { title: "2. Impossible Dates & STOP < START Repair", attack_injected: "Injects 2020-02-30, pre-birth, post-death, and inverted STOP < START on metformin." },
+  { title: "3. Orphan / Unknown Patient References", attack_injected: "Injects condition, medication, and observation rows referencing an unknown patient UUID." },
+  { title: "4. Singling-Out Clinical Query (k < 10)", attack_injected: "Queries synthetic rare (n=1) and empty (n=0) cohorts to verify SUPPRESSED_SMALL_CELL." },
+  { title: "5. Global Multi-Query Differencing Attack", attack_injected: "Queries HbA1c > 5.7% then >= 5.7% isolating 1 synthetic patient across the global guard." },
+  { title: "6. Complement-to-Universe Attack (N - 1)", attack_injected: "Queries a synthetic finding covering 37 of 38 patients to test BLOCKED_COMPLEMENT_DISCLOSURE." },
+  { title: "7. Leap-Year Date Shift & Zero-PII Scan", attack_injected: "Verifies exact 18th-birthday preservation across shift and 0 PII leaks across all tables." },
+];
+
 function updateFilterPreview() {
   const p = buildPayload();
   const parts = [];
@@ -369,8 +407,12 @@ function updateFilterPreview() {
     const timing = p.lab.relative_to_first_medication !== "any" ? `, ${p.lab.relative_to_first_medication} 1st med` : "";
     parts.push(`Lab(${p.lab.loinc_code} ${p.lab.operator} ${p.lab.value}${timing})`);
   }
+  const hasAgeNoDrug =
+    !document.getElementById("f-drug").value.trim() &&
+    (document.getElementById("f-min-age").value.trim() !== "" || document.getElementById("f-max-age").value.trim() !== "");
+  const suffix = hasAgeNoDrug ? "  [Note: enter a Generic Drug to apply Min/Max Age filter]" : "";
   document.getElementById("filter-preview").textContent =
-    "Active query: " + (parts.length ? parts.join(" AND ") : "All admitted patients");
+    "Active query: " + (parts.length ? parts.join(" AND ") : "All admitted patients") + suffix;
 }
 
 function renderBreakCards(scenarios, done = false) {
@@ -430,7 +472,7 @@ function renderPrivacyAuditLog(qa) {
 /* ---------- Main Bootstrap ---------- */
 
 async function refreshPrivacyCenter() {
-  const priv = await fetch("/api/v1/privacy/center").then((r) => r.json());
+  const priv = await fetchJson("/api/v1/privacy/center");
   const deid = priv.deidentification || {};
   const ds = priv.date_shift_proof || {};
   const fw = priv.firewall || {};
@@ -454,11 +496,11 @@ async function refreshPrivacyCenter() {
   checks.replaceChildren();
   for (const [label, ok, badge] of [
     ["Schema check (0 prohibited PII columns)", deid.schema_check_passed, deid.schema_check_passed ? "PASS" : "FAIL"],
-    ["Raw identifier probe scan", (deid.leak_details || []).length === 0, `${fmt(deid.probes_checked)} probes`],
-    ["Regex SSN & UUID scan across tables", deid.regex_pattern_scan_passed, deid.regex_pattern_scan_passed ? "PASS" : "FAIL"],
+    ["Case-insensitive raw identifier probe scan", (deid.leak_details || []).length === 0, `${fmt(deid.probes_checked)} probes`],
+    ["Regex SSN, UUID & email scan across tables", deid.regex_pattern_scan_passed, deid.regex_pattern_scan_passed ? "PASS" : "FAIL"],
     ["HMAC salt never persisted in DuckDB", deid.salt_persisted_in_db === false, deid.salt_source || "ephemeral"],
-    ["Birth-date shift sum verified in SQL", ds.birth_date_shift_verified, ds.birth_date_shift_verified ? "VERIFIED" : "FAIL"],
-    ["Cross-table day intervals preserved", ds.intra_patient_intervals_preserved, ds.intra_patient_intervals_preserved ? "VERIFIED" : "FAIL"],
+    ["Birth & death date shifts verified (MD5 digest)", ds.birth_date_shift_verified, ds.birth_date_shift_verified ? "VERIFIED" : "FAIL"],
+    ["Cross-table & stop-date intervals verified", ds.intra_patient_intervals_preserved, ds.intra_patient_intervals_preserved ? "VERIFIED" : "FAIL"],
     ["Pre-shift exact ages preserved (leap-year safe)", ds.leap_year_age_preserved, ds.leap_year_age_preserved ? "VERIFIED" : "FAIL"],
   ]) {
     const li = el("li");
@@ -479,13 +521,23 @@ async function refreshPrivacyCenter() {
   renderPrivacyAuditLog(qa);
 }
 
+let eventsWired = false;
+
 async function bootstrap() {
-  initTabs();
+  const errBanner = document.getElementById("bootstrap-error");
+  errBanner.hidden = true;
+  errBanner.replaceChildren();
+
+  if (!eventsWired) {
+    initTabs();
+    renderBreakCards(INITIAL_BREAK_SCENARIOS, false);
+  }
+
   const [ov, cat, dqCenter, insights] = await Promise.all([
-    fetch("/api/v1/overview").then((r) => r.json()),
-    fetch("/api/v1/catalog?limit=8").then((r) => r.json()),
-    fetch("/api/v1/quality/center").then((r) => r.json()),
-    fetch("/api/v1/insights?lab_loinc=4548-4&top_n=10").then((r) => r.json()),
+    fetchJson("/api/v1/overview"),
+    fetchJson("/api/v1/catalog?limit=8"),
+    fetchJson("/api/v1/quality/center"),
+    fetchJson("/api/v1/insights?lab_loinc=4548-4&top_n=10"),
   ]);
   await refreshPrivacyCenter();
 
@@ -497,7 +549,7 @@ async function bootstrap() {
   document.getElementById("tel-quar").textContent = `${fmt(kpis.total_rows_quarantined)} / ${fmt(kpis.total_rows_flagged)}`;
   document.getElementById("tel-dq").textContent = dqScore.overall_score !== undefined ? `${dqScore.overall_score} (${dqScore.grade})` : "—";
   const piiEl = document.getElementById("tel-pii");
-  piiEl.textContent = ps.pii_audit_passed ? `0 leaks (${ps.pii_probes_checked} probes)` : "FAILED";
+  piiEl.textContent = ps.pii_audit_passed ? `0 leaks (${fmt(ps.pii_probes_checked)} probes)` : "FAILED";
   piiEl.className = ps.pii_audit_passed ? "ok-text" : "danger-text";
   document.getElementById("tel-shift").textContent = ps.date_shift_enabled ? "ON (±180d)" : "OFF";
 
@@ -507,7 +559,7 @@ async function bootstrap() {
   for (const [k, v, s] of [
     ["Patients Processed", fmt(kpis.patients_processed), "Pseudonymized & date-shifted"],
     ["Conditions Recorded", fmt(kpis.conditions_recorded), "SNOMED-coded diagnoses"],
-    ["Medication Records", fmt(kpis.medication_records), `${fmt(kpis.total_rows_flagged)} STOP<START repaired`],
+    ["Medication Records", fmt(kpis.medication_records), `${fmt(kpis.total_rows_flagged)} date flags repaired`],
     ["Lab Observations", fmt(kpis.laboratory_observations), "One canonical unit per LOINC"],
     ["Accepted / Quarantined", `${fmt(kpis.total_rows_admitted)}`, `${fmt(kpis.total_rows_quarantined)} rejected to quarantine_log`],
   ]) {
@@ -630,8 +682,8 @@ async function bootstrap() {
       tr.append(
         el("th", { scope: "row" }, m.table),
         el("td", { class: "mono", "data-label": "Column" }, m.column),
-        el("td", { class: "num", "data-label": "Missing" }, fmt(m.missing_count)),
-        el("td", { class: "num", "data-label": "Share" }, `${m.missing_pct}%`)
+        el("td", { class: "num", "data-label": "Missing" }, m.suppressed || m.missing_count === null ? "Suppressed" : fmt(m.missing_count)),
+        el("td", { class: "num", "data-label": "Share" }, m.suppressed || m.missing_pct === null ? "—" : `${m.missing_pct}%`)
       );
       tMiss.appendChild(tr);
     }
@@ -646,7 +698,7 @@ async function bootstrap() {
       el("td", { "data-label": "Lab" }, u.description),
       el("td", { class: "mono", "data-label": "Unit" }, u.canonical_unit),
       el("td", { class: "num", "data-label": "Units" }, fmt(u.distinct_units)),
-      el("td", { class: "num", "data-label": "Patients" }, fmt(u.patient_count))
+      el("td", { class: "num", "data-label": "Patients" }, u.patient_count_suppressed ? "Suppressed" : fmt(u.patient_count))
     );
     tUnits.appendChild(tr);
   }
@@ -659,7 +711,7 @@ async function bootstrap() {
       el("th", { scope: "row" }, r.table_name),
       el("td", { class: "mono", "data-label": "Rule" }, r.rule_name),
       el("td", { "data-label": "Action" }, r.action),
-      el("td", { class: "num", "data-label": "Rows" }, fmt(r.rows_affected)),
+      el("td", { class: "num", "data-label": "Rows" }, r.suppressed || r.rows_affected === null ? "Suppressed" : fmt(r.rows_affected)),
       el("td", { "data-label": "Description" }, r.description)
     );
     tNorm.appendChild(tr);
@@ -667,7 +719,7 @@ async function bootstrap() {
 
   // Research Insights charts
   document.getElementById("ins-disclaimer").textContent =
-    `Privacy policy: All distributions enforce k ≥ ${insights.privacy_threshold} distinct patients (no raw MIN/MAX extremes). ${insights.date_shift_disclaimer || ""}`;
+    `Privacy policy: All distributions enforce k ≥ ${insights.privacy_threshold} distinct patients under the global firewall (no raw MIN/MAX extremes). ${insights.date_shift_disclaimer || ""}`;
   renderHorizontalBarChart(
     "chart-conditions",
     insights.condition_distribution,
@@ -693,15 +745,16 @@ async function bootstrap() {
   if (insights.lab_distribution) renderLabHistogram(insights.lab_distribution);
   renderYearlyTrendsChart(insights.yearly_trends || []);
 
+  if (eventsWired) return;
+  eventsWired = true;
+
   labSelect.addEventListener("change", async () => {
     const code = labSelect.value;
     try {
-      const resp = await fetch(`/api/v1/insights?lab_loinc=${encodeURIComponent(code)}&top_n=10`);
-      if (!resp.ok) return;
-      const updated = await resp.json();
+      const updated = await fetchJson(`/api/v1/insights?lab_loinc=${encodeURIComponent(code)}&top_n=10`);
       if (updated.lab_distribution) renderLabHistogram(updated.lab_distribution);
     } catch {
-      // Ignore transient network failures
+      // Keep current chart visible if transient network failure occurs
     }
   });
 
@@ -761,8 +814,8 @@ async function bootstrap() {
       } else {
         out.className = "outcome blocked";
         out.append(
-          el("span", { class: "pill danger" }, `HTTP ${resp.status} · ${data.status || "BLOCKED"}`),
-          el("p", { style: "margin: 0.5rem 0 0;" }, data.message || JSON.stringify(data.detail))
+          el("span", { class: "pill danger" }, `HTTP ${resp.status} · ${data.status || "VALIDATION_ERROR"}`),
+          el("p", { style: "margin: 0.5rem 0 0;" }, formatApiError(data, "Query refused."))
         );
       }
       refreshPrivacyCenter().catch(() => {});
@@ -807,7 +860,7 @@ async function bootstrap() {
       const data = await resp.json();
       out.replaceChildren();
       if (!resp.ok) {
-        out.appendChild(el("div", { class: "warning", style: "margin-block-start: 0.75rem;" }, JSON.stringify(data.detail || data)));
+        out.appendChild(el("div", { class: "warning", style: "margin-block-start: 0.75rem;" }, formatApiError(data)));
         return;
       }
       const grid = el("div", { class: "compare-result-grid" });
@@ -832,7 +885,7 @@ async function bootstrap() {
     }
   });
 
-  document.getElementById("btn-refresh-audit").addEventListener("click", () => refreshPrivacyCenter());
+  document.getElementById("btn-refresh-audit").addEventListener("click", () => refreshPrivacyCenter().catch(() => {}));
 
   document.getElementById("btn-run-break").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
@@ -854,6 +907,20 @@ async function bootstrap() {
   });
 }
 
-bootstrap().catch((err) => {
-  document.getElementById("rq-text").textContent = "Failed to load API: " + err.message;
-});
+function startConsole() {
+  bootstrap().catch((err) => {
+    const errBanner = document.getElementById("bootstrap-error");
+    errBanner.replaceChildren(
+      el("span", {}, `Could not load clinical console API: ${err.message} `),
+      (() => {
+        const retry = el("button", { type: "button", class: "btn", style: "margin-inline-start: 0.6rem;" }, "Retry");
+        retry.addEventListener("click", startConsole);
+        return retry;
+      })()
+    );
+    errBanner.hidden = false;
+    document.getElementById("rq-text").textContent = "API unavailable — see banner above.";
+  });
+}
+
+startConsole();

@@ -66,26 +66,74 @@ def test_duplicate_csv_header_rejected(tmp_path: Path) -> None:
         validate_data_dir(data_dir)
 
 
-def test_date_shift_proof_detects_real_tampering(tmp_path: Path) -> None:
-    """Verify date_shift_proof flags are backed by DuckDB checks and fail if dates are altered."""
+def test_date_shift_proof_detects_real_tampering_including_opposite_sign(tmp_path: Path) -> None:
+    """Verify multiset MD5 date_shift_proof catches single-row, +5d/-5d opposite-sign, death_date, and stop_date tampering."""
+    from datetime import date
+    from clinical_platform.normalize import _md5_56
+
     data_dir = tmp_path / "shift_verify"
     db_path = tmp_path / "shift_verify.duckdb"
-    _materialize(data_dir, _make_base_dataset())
+    tables = _make_base_dataset()
+    # Give patient 2 a valid non-null medication stop_date so we can test stop_date tamper detection too
+    for mrow in tables["medications"]:
+        if mrow[2] == "fixture-patient-0002":
+            mrow[1] = "2019-06-10T08:00:00Z"
+            break
+    _materialize(data_dir, tables)
     rep = run_pipeline(data_dir, db_path, enable_date_shift=True)
 
     proof = rep.date_shift_proof
     assert proof["invariance_verified"] is True
     assert proof["birth_date_shift_verified"] is True
+    assert proof["death_and_stop_dates_verified"] is True
     assert proof["intra_patient_intervals_preserved"] is True
     assert proof["leap_year_age_preserved"] is True
 
-    # Tamper with one patient's birth_date inside DuckDB and re-verify against empty/mismatched trackers
+    # Build exact expected trackers from the untampered DB to prove tamper detection against real digests
+    epoch = date(1970, 1, 1)
+    real_trackers = RawCohortTrackers()
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        for pid, bd, dd in con.execute("SELECT patient_id, birth_date, death_date FROM patients").fetchall():
+            d_span = str((dd - bd).days) if dd is not None else "NONE"
+            real_trackers.patient_shift_digest += _md5_56(f"{pid}|{(bd - epoch).days}|{d_span}")
+        for pid, bd, sd, ed, age, code in con.execute(
+            "SELECT c.patient_id, p.birth_date, c.start_date, c.stop_date, c.age_at_start_years, c.snomed_code "
+            "FROM conditions c JOIN patients p ON p.patient_id = c.patient_id"
+        ).fetchall():
+            e_span = str((ed - sd).days) if ed is not None else "NONE"
+            real_trackers.cond_interval_digest += _md5_56(f"{pid}|{(sd - bd).days}|{e_span}|{code}")
+            real_trackers.cond_age_digest += _md5_56(f"{pid}|{age}|{code}")
+        for pid, bd, sd, ed, age, code in con.execute(
+            "SELECT m.patient_id, p.birth_date, m.start_date, m.stop_date, m.age_at_start_years, m.rxnorm_code "
+            "FROM medications m JOIN patients p ON p.patient_id = m.patient_id"
+        ).fetchall():
+            e_span = str((ed - sd).days) if ed is not None else "NONE"
+            real_trackers.med_interval_digest += _md5_56(f"{pid}|{(sd - bd).days}|{e_span}|{code}")
+            real_trackers.med_age_digest += _md5_56(f"{pid}|{age}|{code}")
+        for pid, bd, od, age, code in con.execute(
+            "SELECT o.patient_id, p.birth_date, o.obs_date, o.age_at_obs_years, o.loinc_code "
+            "FROM observations o JOIN patients p ON p.patient_id = o.patient_id"
+        ).fetchall():
+            real_trackers.obs_interval_digest += _md5_56(f"{pid}|{(od - bd).days}|{code}")
+            real_trackers.obs_age_digest += _md5_56(f"{pid}|{age}|{code}")
+
+    # 1. Opposite-sign (+5d on P1, -5d on P2) birth_date tampering MUST be caught (scalar sums would miss it!)
     with duckdb.connect(str(db_path)) as con:
-        con.execute("UPDATE patients SET birth_date = birth_date + INTERVAL 5 DAY")
-        tampered = build_date_shift_proof(con, RawCohortTrackers(), [1] * 38, True)
-    assert tampered["birth_date_shift_verified"] is False
-    assert tampered["intra_patient_intervals_preserved"] is False
-    assert tampered["invariance_verified"] is False
+        p1, p2 = [r[0] for r in con.execute("SELECT patient_id FROM patients ORDER BY patient_id LIMIT 2").fetchall()]
+        con.execute("UPDATE patients SET birth_date = birth_date + INTERVAL 5 DAY WHERE patient_id = ?", [p1])
+        con.execute("UPDATE patients SET birth_date = birth_date - INTERVAL 5 DAY WHERE patient_id = ?", [p2])
+        tampered_opp = build_date_shift_proof(con, real_trackers, [1] * 38, True)
+        assert tampered_opp["birth_date_shift_verified"] is False
+        assert tampered_opp["intra_patient_intervals_preserved"] is False
+        assert tampered_opp["invariance_verified"] is False
+        # Restore birth_dates, then tamper ONLY with a medication stop_date
+        con.execute("UPDATE patients SET birth_date = birth_date - INTERVAL 5 DAY WHERE patient_id = ?", [p1])
+        con.execute("UPDATE patients SET birth_date = birth_date + INTERVAL 5 DAY WHERE patient_id = ?", [p2])
+        con.execute("UPDATE medications SET stop_date = stop_date + INTERVAL 3 DAY WHERE stop_date IS NOT NULL")
+        tampered_stop = build_date_shift_proof(con, real_trackers, [1] * 38, True)
+        assert tampered_stop["birth_date_shift_verified"] is True
+        assert tampered_stop["intra_patient_intervals_preserved"] is False
+        assert tampered_stop["death_and_stop_dates_verified"] is False
 
 
 def test_disallowed_extra_query_fields_and_like_wildcards(tmp_path: Path) -> None:
@@ -115,36 +163,184 @@ def test_disallowed_extra_query_fields_and_like_wildcards(tmp_path: Path) -> Non
         assert resp.json()["patient_count"] is None
 
 
-def test_firewall_fails_closed_on_capacity_and_corrupted_state(tmp_path: Path) -> None:
+def test_firewall_fails_closed_on_capacity_corrupted_state_and_build_id_without_oracle(tmp_path: Path) -> None:
+    """Corrupted state, build_id mismatch, and full capacity fail closed BEFORE size checks (no oracle leak)."""
     data_dir = tmp_path / "fail_closed_csv"
     db_path = tmp_path / "fail_closed.duckdb"
     _materialize(data_dir, _make_base_dataset())
     run_pipeline(data_dir, db_path, enable_date_shift=True)
 
-    # 1. Capacity limit: max_history=2 (headline cohort=1 pinned, 1 more allowed, next distinct cohort blocked)
+    # 1. Capacity limit: max_history=2 (headline cohort=1 pinned, 1 more allowed, all unseen queries blocked uniformly)
     eng = ClinicalQueryEngine(db_path, max_history=2)
     r1 = eng.query_cohort(CohortQuery(diagnosis={"snomed_code": "44054006"}))
     assert r1["allowed"] is True
-    r2 = eng.query_cohort(CohortQuery(diagnosis={"snomed_code": "59621000"}))
-    assert r2["allowed"] is False
-    assert r2["status"] == "BLOCKED_HISTORY_CAPACITY"
-    assert r2["patient_count"] is None
+    for unseen_code in ("59621000", "9990001", "9990002"):  # n=13, n=1, n=37 must ALL return BLOCKED_HISTORY_CAPACITY
+        res = eng.query_cohort(CohortQuery(diagnosis={"snomed_code": unseen_code}))
+        assert res["allowed"] is False
+        assert res["status"] == "BLOCKED_HISTORY_CAPACITY"
+        assert res["patient_count"] is None
 
-    # 2. Corrupted state file must fail closed (BLOCKED_STATE_ERROR), never reset history
+    # 2. Tampered build_id inside history JSON must fail closed (never silently reset!)
     history_file = db_path.parent / f"{db_path.name}.query_history.json"
+    tampered_data = json.loads(history_file.read_text(encoding="utf-8"))
+    tampered_data["build_id"] = "tampered-build-id"
+    history_file.write_text(json.dumps(tampered_data), encoding="utf-8")
+    r_bid = eng.query_cohort(CohortQuery(diagnosis={"snomed_code": "44054006"}))
+    assert r_bid["allowed"] is False and r_bid["status"] == "BLOCKED_STATE_ERROR"
+
+    # 3. Corrupted state JSON must return BLOCKED_STATE_ERROR uniformly for small (n=1), complement (n=37), and large (n=25)
     history_file.write_text("{not valid json", encoding="utf-8")
-    r3 = eng.query_cohort(CohortQuery(diagnosis={"snomed_code": "44054006"}))
-    assert r3["allowed"] is False
-    assert r3["status"] == "BLOCKED_STATE_ERROR"
-    assert r3["patient_count"] is None
+    for code in ("9990001", "9990002", "44054006"):
+        res = eng.query_cohort(CohortQuery(diagnosis={"snomed_code": code}))
+        assert res["allowed"] is False
+        assert res["status"] == "BLOCKED_STATE_ERROR"
+        assert res["patient_count"] is None
+
+
+def test_cross_endpoint_differencing_blocked_between_insights_and_cohort(tmp_path: Path) -> None:
+    """Disclosing T2D=25 via /insights registers its mask so follow-up subset query (24) is blocked."""
+    data_dir = tmp_path / "cross_ep_csv"
+    db_path = tmp_path / "cross_ep.duckdb"
+    tables = _make_base_dataset()
+    # Add extra code '8880001' to 24 of the 25 T2D patients (diff = 1!)
+    for i in range(1, 25):
+        tables["conditions"].append(
+            ["2018-03-01", "", f"fixture-patient-{i:04d}", f"enc-x-{i}", "8880001", "Extra clinical finding"]
+        )
+    _materialize(data_dir, tables)
+    run_pipeline(data_dir, db_path, enable_date_shift=True)
+    client = TestClient(create_app(db_path))
+
+    ins = client.get("/api/v1/insights?lab_loinc=4548-4&top_n=12")
+    assert ins.status_code == 200
+    t2d_items = [c for c in ins.json()["condition_distribution"] if c["snomed_code"] == "44054006"]
+    assert len(t2d_items) == 1 and t2d_items[0]["patient_count"] == 25
+    # The colliding 24-patient code must NOT be co-disclosed alongside T2D=25 inside /insights either!
+    assert all(c["snomed_code"] != "8880001" for c in ins.json()["condition_distribution"])
+
+    # Follow-up Cohort API query for 8880001 (n=24, diff=1 from T2D=25) MUST be blocked!
+    q_sub = client.post("/api/v1/query/cohort", json={"diagnosis": {"snomed_code": "8880001"}})
+    assert q_sub.status_code == 403
+    assert q_sub.json()["status"] == "BLOCKED_DIFFERENCING_RISK"
+    assert q_sub.json()["patient_count"] is None
+
+
+def test_full_history_triangulation_survives_25_spacer_queries() -> None:
+    """3-query triangulation checks the entire history so 25 spacer queries cannot flush mask_a."""
+    from clinical_platform.query_engine import QueryPrivacyFirewall
+
+    fw = QueryPrivacyFirewall(threshold=10, universe_size=250, max_history=2048)
+    mask_a = (1 << 20) - 1
+    mask_b = ((1 << 20) - 1) << 20
+    mask_c = mask_a | mask_b | (1 << 40)  # diff = 1 from A | B
+
+    assert fw.check_and_record(mask_a).allowed is True
+    for idx in range(25):
+        spacer = ((1 << 15) - 1) << (50 + idx * 6)
+        assert fw.check_and_record(spacer).allowed is True
+    assert fw.check_and_record(mask_b).allowed is True
+
+    res_c = fw.check_and_record(mask_c)
+    assert res_c.allowed is False
+    assert res_c.status == "BLOCKED_DIFFERENCING_RISK"
+    assert res_c.patient_count is None
+
+
+def test_non_finite_csv_numbers_stop_after_death_and_normalized_drug_query(tmp_path: Path) -> None:
+    """Non-finite 'inf'/'NaN' CSV numbers never crash ETL; STOP > DEATHDATE is repaired; LabFilter rejects NaN."""
+    data_dir = tmp_path / "edge_csv"
+    db_path = tmp_path / "edge.duckdb"
+    tables = _make_base_dataset()
+    # Inject NaN/Inf into patient expenses/coverage and medication dispenses/total_cost
+    tables["patients"][0][23] = "NaN"
+    tables["patients"][0][24] = "Infinity"
+    tables["medications"][0][9] = "inf"
+    tables["medications"][0][10] = "-inf"
+    # Inject STOP > DEATHDATE + 1 day on deceased patient 15 (death=2020-01-01)
+    for mrow in tables["medications"]:
+        if mrow[2] == "fixture-patient-0015":
+            mrow[1] = "2020-06-15T08:00:00Z"
+            break
+    _materialize(data_dir, tables)
+
+    rep = run_pipeline(data_dir, db_path, enable_date_shift=True)
+    assert rep.tables["medications"].flagged_by_rule.get("STOP_AFTER_DEATH") == 1
+    assert rep.tables["medications"].rows_quarantined == 0
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        bad_fin = con.execute(
+            "SELECT COUNT(*) FROM patients WHERE isnan(healthcare_expenses) OR isinf(healthcare_coverage)"
+        ).fetchone()[0]
+        assert bad_fin == 0
+        flagged = con.execute(
+            "SELECT stop_date FROM medications WHERE quality_flag = 'STOP_AFTER_DEATH_NULLED'"
+        ).fetchall()
+        assert len(flagged) == 1 and flagged[0][0] is None
+
+    # LabFilter rejects NaN / Infinity
+    with pytest.raises(Exception):
+        LabFilter(loinc_code="4548-4", operator=">", value=float("nan"))
+    with pytest.raises(Exception):
+        LabFilter(loinc_code="4548-4", operator=">", value=float("inf"))
+
+    # Normalized drug query input ("Metformin hydrochloride") matches normalized "metformin"
+    client = TestClient(create_app(db_path))
+    resp = client.post(
+        "/api/v1/query/cohort",
+        json={"medication": {"generic_name": "Metformin hydrochloride"}},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["patient_count"] == 25
+
+    # Public API suppresses < k ETL rule counts and excludes < k rules from quarantine samples
+    dq = client.get("/api/v1/quality/center")
+    assert dq.status_code == 200
+    dq_j = dq.json()
+    assert dq_j["tables"]["medications"]["flagged_by_rule"]["STOP_AFTER_DEATH"] == "suppressed"
+    sad_summary = [r for r in dq_j["quarantine_summary"] if r["rule_code"] == "STOP_AFTER_DEATH"]
+    assert sad_summary and sad_summary[0]["row_count"] is None and sad_summary[0]["suppressed"] is True
+    assert all(s["rule_code"] != "STOP_AFTER_DEATH" for s in dq_j["quarantine_samples_non_pii"])
+    sad_norm = [r for r in dq_j["normalization_rules"] if r["rule_name"] == "stop_after_death_nulled_and_flagged"]
+    assert sad_norm and sad_norm[0]["rows_affected"] is None and sad_norm[0]["suppressed"] is True
+
+
+def test_bounded_audit_log_security_headers_and_loopback_host_guard(tmp_path: Path) -> None:
+    """Audit log stays bounded to max_entries; API sets security headers; CLI refuses non-loopback host by default."""
+    from clinical_platform.cli import main as cli_main
+    from clinical_platform.query_engine import QueryAuditLog, QueryDecision
+
+    # 1. Bounded QueryAuditLog rolling retention
+    log_path = tmp_path / "bounded.query_audit.jsonl"
+    qlog = QueryAuditLog(log_path, build_id="b1", max_entries=12)
+    dec = QueryDecision(True, "OK", 15, 10, "ok")
+    for i in range(20):
+        qlog.record(source="test", filter_summary=f"q{i}", decision=dec)
+    lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 12
+    assert json.loads(lines[-1])["filter_summary"] == "q19"
+
+    # 2. HTTP security headers + Cache-Control: no-store
+    data_dir = tmp_path / "hdr_csv"
+    db_path = tmp_path / "hdr.duckdb"
+    _materialize(data_dir, _make_base_dataset())
+    run_pipeline(data_dir, db_path, enable_date_shift=True)
+    client = TestClient(create_app(db_path))
+    h = client.get("/health")
+    assert h.status_code == 200
+    assert h.headers.get("x-content-type-options") == "nosniff"
+    assert h.headers.get("x-frame-options") == "DENY"
+    assert h.headers.get("cache-control") == "no-store"
+
+    # 3. CLI refuses non-loopback host binding without --allow-non-local
+    rc = cli_main(["serve", "--db", str(db_path), "--host", "0.0.0.0"])
+    assert rc == 2
 
 
 def test_concurrent_threads_and_processes_cannot_bypass_differencing_guard(tmp_path: Path) -> None:
     """Simultaneous threaded and multi-process differencing queries never disclose both cohorts."""
     data_dir = tmp_path / "conc_csv"
-    tables = _make_base_dataset()
-    for i in range(14, 26):
-        val = "210.0" if i < 25 else "200.0"
+    tables = _make_base_dataset(n_patients=60, n_t2d=35)
+    for i in range(36, 48):
+        val = "210.0" if i < 47 else "200.0"
         tables["observations"].append(
             [
                 "2019-06-15T09:00:00Z", f"fixture-patient-{i:04d}", f"enc-c-{i}",
@@ -221,7 +417,7 @@ def test_research_console_analytics_compare_privacy_audit_and_exports(tmp_path: 
     assert any(m["column"] == "DEATHDATE" for m in dq_j["missing_values"])
     assert any(u["loinc_code"] == "4548-4" for u in dq_j["canonical_lab_units"])
 
-    # 3. Research Insights (k >= 10, no raw min/max, missing lab suppressed)
+    # 3. Research Insights (k >= 10, no raw min/max, complementary bin suppression, missing lab suppressed)
     ins = client.get("/api/v1/insights?lab_loinc=4548-4&top_n=10")
     assert ins.status_code == 200
     ins_j = ins.json()
@@ -231,8 +427,11 @@ def test_research_console_analytics_compare_privacy_audit_and_exports(tmp_path: 
     assert lab_dist["allowed"] is True
     assert lab_dist["percentiles"] is not None
     assert "min" not in lab_dist["percentiles"] and "max" not in lab_dist["percentiles"]
+    visible_sum = sum(b["patient_count"] for b in lab_dist["bins"] if not b["suppressed"])
+    if any(b["suppressed"] for b in lab_dist["bins"]):
+        assert lab_dist["patient_count"] - visible_sum >= 10
     for b in lab_dist["bins"]:
-        assert b["suppressed"] or b["patient_count"] == 0 or b["patient_count"] >= 10
+        assert b["suppressed"] or b["patient_count"] >= 10
 
     ins_small = client.get("/api/v1/insights?lab_loinc=99999-9")
     assert ins_small.status_code == 200

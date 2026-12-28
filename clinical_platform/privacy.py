@@ -31,9 +31,10 @@ _ENTITY_PREFIX: dict[str, str] = {
 
 MIN_SALT_BYTES: int = 16
 
-# Regex patterns to catch leaked SSNs or raw standard UUIDs anywhere in the output database
+# Regex patterns to catch leaked SSNs, raw standard UUIDs, or email addresses anywhere in the output database
 _SSN_REGEX = r"(?:^|[^0-9])\d{3}-\d{2}-\d{4}(?:[^0-9]|$)"
 _UUID_REGEX = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_EMAIL_REGEX = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 
 
 class PrivacyEngine:
@@ -138,24 +139,34 @@ class PrivacyEngine:
 def scan_database_for_pii(
     con: duckdb.DuckDBPyConnection,
     pii_probes: dict[str, set[str]],
+    *,
+    include_metadata: bool = False,
+    tables: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Verify that zero raw PII, prohibited columns, SSNs, or raw UUIDs exist in DuckDB.
+    """Verify that zero raw PII, prohibited columns, SSNs, UUIDs, or emails exist in DuckDB.
 
     Runs three independent checks across all clinical and audit tables:
     1. Schema check: confirms zero stripped PII column names exist in any DuckDB table.
-    2. Probe scan: checks sampled raw identifiers (patient/encounter/payer IDs, SSN,
-       drivers, passport, names, addresses) against every VARCHAR column.
-    3. Regex scan: checks all VARCHAR columns for raw SSN or standard UUID patterns.
+    2. Case-insensitive probe scan: checks 100% of raw patient IDs (exact match) plus
+       sampled raw identifiers (SSN, drivers, passport, names, addresses, encounter/payer IDs)
+       against every VARCHAR column (case-insensitive substring match on free-text columns).
+    3. Regex scan: checks all VARCHAR columns for raw SSN, standard UUID, or email patterns.
     """
-    tables_to_scan = [
-        "patients",
-        "conditions",
-        "medications",
-        "observations",
-        "quarantine_log",
-        "normalization_audit",
-        "data_quality_warnings",
-    ]
+    if tables is not None:
+        tables_to_scan = list(tables)
+    else:
+        tables_to_scan = [
+            "patients",
+            "conditions",
+            "medications",
+            "observations",
+            "quarantine_log",
+            "normalization_audit",
+            "data_quality_warnings",
+        ]
+        if include_metadata:
+            tables_to_scan.append("pipeline_metadata")
+
     prohibited_names = {col.lower() for col in STRIPPED_PII_COLUMNS}
     prohibited_columns_found: list[dict[str, str]] = []
     varchar_columns_by_table: dict[str, list[str]] = {}
@@ -180,48 +191,93 @@ def scan_database_for_pii(
                 vcols.append(col_name)
         varchar_columns_by_table[tbl] = vcols
 
-    # Filter to reasonably distinctive tokens (>= 5 chars) to avoid false positives on short strings
-    probe_tokens: list[tuple[str, str]] = []
+    # Split into:
+    # - exact_tokens: ALL probes (including 100% of raw_patient_id) checked via O(N) hash join on LOWER()
+    # - substr_tokens: compact distinctive probes (>= 5 chars, excluding bulk raw_patient_id_all) for
+    #   case-insensitive scanning on free-text / audit columns. Short human names (first_name/last_name)
+    #   require word boundaries so 5-char names like 'ed239' do not false-match inside base64 PNG blobs,
+    #   while still catching lowercased leaked names like 'patient aliceprobe lab'.
+    import re as _re
+
+    exact_tokens: list[tuple[str, str]] = []
+    substr_tokens: list[tuple[str, str, int, str]] = []
+    seen_exact: set[tuple[str, str]] = set()
+    seen_substr: set[tuple[str, str]] = set()
+
     for category, values in pii_probes.items():
+        is_bulk_id = category == "raw_patient_id_all"
+        effective_cat = "raw_patient_id" if is_bulk_id else category
+        word_bounded = 1 if effective_cat in ("first_name", "last_name") else 0
         for val in sorted(values):
-            cleaned = val.strip()
-            if len(cleaned) >= 5:
-                probe_tokens.append((category, cleaned))
+            cleaned = val.strip().lower()
+            if len(cleaned) < 5:
+                continue
+            pair = (effective_cat, cleaned)
+            if pair not in seen_exact:
+                seen_exact.add(pair)
+                exact_tokens.append(pair)
+            if not is_bulk_id and pair not in seen_substr:
+                seen_substr.add(pair)
+                wb_pattern = f"(^|[^a-z0-9]){_re.escape(cleaned)}([^a-z0-9]|$)" if word_bounded else ""
+                substr_tokens.append((effective_cat, cleaned, word_bounded, wb_pattern))
 
     leaks: list[dict[str, Any]] = []
     regex_hits: list[dict[str, Any]] = []
 
-    if probe_tokens:
-        con.execute("CREATE TEMP TABLE _pii_probes (category VARCHAR, token VARCHAR)")
-        con.executemany("INSERT INTO _pii_probes VALUES (?, ?)", probe_tokens)
+    if exact_tokens:
+        con.execute("CREATE TEMP TABLE _pii_probes_exact (category VARCHAR, token VARCHAR)")
+        con.executemany("INSERT INTO _pii_probes_exact VALUES (?, ?)", exact_tokens)
+    if substr_tokens:
+        con.execute(
+            "CREATE TEMP TABLE _pii_probes_substr "
+            "(category VARCHAR, token VARCHAR, word_bounded INTEGER, wb_pattern VARCHAR)"
+        )
+        con.executemany("INSERT INTO _pii_probes_substr VALUES (?, ?, ?, ?)", substr_tokens)
 
     try:
         for tbl, vcols in varchar_columns_by_table.items():
             for col_name in vcols:
-                if probe_tokens:
-                    if tbl in ("quarantine_log", "data_quality_warnings") or col_name in (
-                        "description",
-                        "text_value",
-                        "reason",
-                        "non_pii_context",
-                        "detail",
-                    ):
-                        q = f"""
-                            SELECT p.category, COUNT(*) AS hits
-                            FROM {tbl} t
-                            JOIN _pii_probes p
-                              ON t.{col_name} IS NOT NULL
-                             AND instr(t.{col_name}, p.token) > 0
-                            GROUP BY p.category
-                        """
-                    else:
-                        q = f"""
-                            SELECT p.category, COUNT(*) AS hits
-                            FROM {tbl} t
-                            JOIN _pii_probes p
-                              ON t.{col_name} = p.token
-                            GROUP BY p.category
-                        """
+                is_freetext = tbl in ("quarantine_log", "data_quality_warnings", "pipeline_metadata") or col_name in (
+                    "description",
+                    "text_value",
+                    "reason",
+                    "non_pii_context",
+                    "detail",
+                    "value",
+                )
+                if is_freetext and substr_tokens:
+                    # Run probe check on distinct non-null values (fast instr pre-filter + word boundary for names)
+                    q = f"""
+                        WITH uniq AS (
+                            SELECT LOWER({col_name}) AS v, COUNT(*) AS cnt
+                            FROM {tbl}
+                            WHERE {col_name} IS NOT NULL
+                            GROUP BY LOWER({col_name})
+                        )
+                        SELECT p.category, SUM(u.cnt) AS hits
+                        FROM uniq u
+                        JOIN _pii_probes_substr p
+                          ON instr(u.v, p.token) > 0
+                         AND (p.word_bounded = 0 OR regexp_matches(u.v, p.wb_pattern))
+                        GROUP BY p.category
+                    """
+                    for category, count in con.execute(q).fetchall():
+                        leaks.append(
+                            {
+                                "table": tbl,
+                                "column": col_name,
+                                "pii_category": category,
+                                "hit_count": int(count),
+                            }
+                        )
+                elif exact_tokens:
+                    q = f"""
+                        SELECT p.category, COUNT(*) AS hits
+                        FROM {tbl} t
+                        JOIN _pii_probes_exact p
+                          ON LOWER(t.{col_name}) = p.token
+                        GROUP BY p.category
+                    """
                     for category, count in con.execute(q).fetchall():
                         leaks.append(
                             {
@@ -232,8 +288,12 @@ def scan_database_for_pii(
                             }
                         )
 
-                # Regex scan for raw SSN or standard UUIDs in every VARCHAR column
-                for pattern_name, pattern_sql in (("raw_ssn_pattern", _SSN_REGEX), ("raw_uuid_pattern", _UUID_REGEX)):
+                # Regex scan for raw SSN, standard UUIDs, or email addresses in every VARCHAR column
+                for pattern_name, pattern_sql in (
+                    ("raw_ssn_pattern", _SSN_REGEX),
+                    ("raw_uuid_pattern", _UUID_REGEX),
+                    ("raw_email_pattern", _EMAIL_REGEX),
+                ):
                     row = con.execute(
                         f"""
                         SELECT COUNT(*)
@@ -254,8 +314,10 @@ def scan_database_for_pii(
                             }
                         )
     finally:
-        if probe_tokens:
-            con.execute("DROP TABLE IF EXISTS _pii_probes")
+        if exact_tokens:
+            con.execute("DROP TABLE IF EXISTS _pii_probes_exact")
+        if substr_tokens:
+            con.execute("DROP TABLE IF EXISTS _pii_probes_substr")
 
     schema_ok = len(prohibited_columns_found) == 0
     regex_ok = len(regex_hits) == 0
@@ -268,7 +330,7 @@ def scan_database_for_pii(
 
     return {
         "passed": schema_ok and regex_ok and probes_ok,
-        "probes_checked": len(probe_tokens),
+        "probes_checked": len(exact_tokens),
         "tables_scanned": len(varchar_columns_by_table),
         "leaks_found": total_leaks,
         "leak_details": leaks,

@@ -1,8 +1,9 @@
 """Privacy-preserving aggregate analytics for Overview, Privacy Center, Data Quality, Insights, and Exports.
 
-Every returned patient count enforces k >= SMALL_CELL_THRESHOLD and complement-to-universe safety.
-Lab value distributions expose P10/P25/P50/P75/P90 percentiles (never raw single-patient MIN/MAX)
-and apply complementary suppression to histogram bins below k.
+Every disclosed patient count is routed through the same persisted global QueryPrivacyFirewall
+as /api/v1/query/cohort so cross-endpoint differencing (e.g. Insights -> Cohort Query) is
+blocked uniformly. Lab distributions expose P10/P25/P50/P75/P90 percentiles only (never raw
+MIN/MAX) and apply small-cell + complementary suppression to histogram bins.
 """
 
 from __future__ import annotations
@@ -93,14 +94,6 @@ EXAMPLE_RESEARCH_QUESTIONS: list[dict[str, Any]] = [
 ]
 
 
-def _is_count_safe(count: int, universe: int, threshold: int) -> bool:
-    if count < threshold:
-        return False
-    if universe >= threshold and 0 < (universe - count) < threshold:
-        return False
-    return True
-
-
 def get_overview(engine: ClinicalQueryEngine) -> dict[str, Any]:
     """Return Overview KPIs, Data Quality Score, headline research question, and safe examples."""
     audit = engine.get_audit_summary()
@@ -152,13 +145,14 @@ def get_privacy_center(engine: ClinicalQueryEngine, *, audit_limit: int = 40) ->
             "complement_guard_enabled": True,
             "differencing_guard_enabled": True,
             "triangulation_guard_enabled": True,
+            "cross_endpoint_unified": True,
             "history_persisted": engine.privacy_firewall.state_path is not None,
             "history_entries_recorded": engine.privacy_firewall.recorded_query_count,
             "history_capacity": engine.privacy_firewall.max_history,
             "eviction_policy": "fail_closed_no_eviction",
             "guardrails": bonuses["bonus_2_privacy_firewall"]["guardrails"],
             "limitations": [
-                "Local differencing guards cannot prevent arbitrary linear reconstruction or cross-host collusion.",
+                "Local differencing guards cannot prevent arbitrary k-way linear reconstruction or cross-host collusion.",
                 "Differential privacy noise is intentionally not implemented so local benchmark counts stay exact.",
                 "Sidecar query history covers one local host/database and resets when the database is rebuilt.",
             ],
@@ -168,24 +162,38 @@ def get_privacy_center(engine: ClinicalQueryEngine, *, audit_limit: int = 40) ->
 
 
 def get_data_quality_center(engine: ClinicalQueryEngine) -> dict[str, Any]:
-    """Return Data Quality Center payload: score, missing values, quarantine/flag logs, rules, and unit checks."""
+    """Return Data Quality Center payload with complement-safe & firewall-guarded lab unit counts."""
     audit = engine.get_audit_summary()
     tables = audit.get("tables", {})
+    k = engine.threshold
+    n_total = engine.universe_size
 
     missing_summary: list[dict[str, Any]] = []
     for tbl_name in ("patients", "conditions", "medications", "observations"):
         t = tables.get(tbl_name, {})
         admitted = max(int(t.get("rows_admitted", 0)), 1)
         for col_name, miss_cnt in sorted(
-            (t.get("missing_by_column") or {}).items(), key=lambda kv: (-kv[1], kv[0])
+            (t.get("missing_by_column") or {}).items(),
+            key=lambda kv: (-(kv[1] if kv[1] is not None else -1), kv[0]),
         ):
-            if miss_cnt > 0:
+            if miss_cnt is None:
+                missing_summary.append(
+                    {
+                        "table": tbl_name,
+                        "column": col_name,
+                        "missing_count": None,
+                        "missing_pct": None,
+                        "suppressed": True,
+                    }
+                )
+            elif miss_cnt > 0:
                 missing_summary.append(
                     {
                         "table": tbl_name,
                         "column": col_name,
                         "missing_count": int(miss_cnt),
                         "missing_pct": round((int(miss_cnt) / admitted) * 100.0, 2),
+                        "suppressed": False,
                     }
                 )
 
@@ -198,16 +206,34 @@ def get_data_quality_center(engine: ClinicalQueryEngine) -> dict[str, Any]:
                 COUNT(DISTINCT canonical_unit) AS unit_count,
                 ANY_VALUE(canonical_unit) AS canonical_unit,
                 COUNT(*) AS obs_rows,
-                COUNT(DISTINCT patient_id) AS n_patients
+                LIST(DISTINCT patient_id) AS pids
             FROM observations
             WHERE value_type = 'numeric' AND canonical_unit IS NOT NULL
             GROUP BY loinc_code
             HAVING COUNT(DISTINCT patient_id) >= ?
+               AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
             ORDER BY obs_rows DESC
             LIMIT 15
             """,
-            [engine.threshold],
+            [k, n_total, n_total, k],
         ).fetchall()
+
+    unit_masks = [engine.mask_from_patient_ids(r[5]) for r in unit_stats_rows]
+    unit_decisions = engine.privacy_firewall.check_and_record_batch(unit_masks)
+
+    canonical_lab_units = []
+    for r, dec in zip(unit_stats_rows, unit_decisions):
+        canonical_lab_units.append(
+            {
+                "loinc_code": r[0],
+                "description": r[1],
+                "distinct_units": int(r[2]),
+                "canonical_unit": r[3],
+                "observation_rows": int(r[4]),
+                "patient_count": dec.patient_count if dec.allowed else None,
+                "patient_count_suppressed": not dec.allowed,
+            }
+        )
 
     return {
         "data_quality_score": audit.get("data_quality_score", {}),
@@ -217,24 +243,13 @@ def get_data_quality_center(engine: ClinicalQueryEngine) -> dict[str, Any]:
         "quarantine_samples_non_pii": audit.get("quarantine_samples_non_pii", []),
         "normalization_rules": audit.get("normalization_rules", []),
         "data_quality_warnings": audit.get("data_quality_warnings", []),
-        "canonical_lab_units": [
-            {
-                "loinc_code": r[0],
-                "description": r[1],
-                "distinct_units": int(r[2]),
-                "canonical_unit": r[3],
-                "observation_rows": int(r[4]),
-                "patient_count": int(r[5]),
-            }
-            for r in unit_stats_rows
-        ],
+        "canonical_lab_units": canonical_lab_units,
     }
 
 
 def _safe_lab_distribution(engine: ClinicalQueryEngine, loinc_code: str) -> dict[str, Any]:
-    """Compute privacy-safe patient-level lab histogram and P10-P90 quantiles (no raw MIN/MAX)."""
+    """Compute firewall-guarded patient-level lab histogram in DuckDB SQL and P10-P90 quantiles."""
     k = engine.threshold
-    n_total = engine.universe_size
     code = loinc_code.strip()
 
     with engine._connect() as con:
@@ -243,8 +258,8 @@ def _safe_lab_distribution(engine: ClinicalQueryEngine, loinc_code: str) -> dict
             SELECT
                 ANY_VALUE(description) AS description,
                 ANY_VALUE(canonical_unit) AS canonical_unit,
-                COUNT(DISTINCT patient_id) AS n_patients,
-                COUNT(*) AS n_obs
+                COUNT(*) AS n_obs,
+                LIST(DISTINCT patient_id) AS pids
             FROM observations
             WHERE loinc_code = ?
               AND numeric_value IS NOT NULL
@@ -252,7 +267,7 @@ def _safe_lab_distribution(engine: ClinicalQueryEngine, loinc_code: str) -> dict
             [code],
         ).fetchone()
 
-        if not meta_row or not meta_row[2]:
+        if not meta_row or not meta_row[3]:
             return {
                 "loinc_code": code,
                 "allowed": False,
@@ -262,30 +277,23 @@ def _safe_lab_distribution(engine: ClinicalQueryEngine, loinc_code: str) -> dict
                 "percentiles": None,
             }
 
-        desc, unit, n_patients, n_obs = meta_row[0], meta_row[1], int(meta_row[2]), int(meta_row[3])
-        if not _is_count_safe(n_patients, n_total, k):
+        desc, unit, n_obs, pids = meta_row[0], meta_row[1], int(meta_row[2]), meta_row[3]
+        total_mask = engine.mask_from_patient_ids(pids)
+        total_dec = engine.privacy_firewall.check_and_record(total_mask)
+        if not total_dec.allowed or total_dec.patient_count is None:
             return {
                 "loinc_code": code,
                 "description": desc,
                 "canonical_unit": unit,
                 "allowed": False,
-                "status": "SUPPRESSED_SMALL_CELL",
-                "message": f"Lab distribution suppressed to protect cohorts below k={k} or complement of N.",
+                "status": total_dec.status,
+                "message": total_dec.message,
                 "bins": [],
                 "percentiles": None,
             }
 
-        # Use each patient's latest recorded numeric reading so every bin counts distinct patients
-        vals_rows = con.execute(
-            """
-            SELECT ARG_MAX(numeric_value, obs_date) AS latest_val
-            FROM observations
-            WHERE loinc_code = ?
-              AND numeric_value IS NOT NULL
-            GROUP BY patient_id
-            """,
-            [code],
-        ).fetchall()
+        n_patients = total_dec.patient_count
+
         q_row = con.execute(
             """
             WITH latest AS (
@@ -306,50 +314,84 @@ def _safe_lab_distribution(engine: ClinicalQueryEngine, loinc_code: str) -> dict
             [code],
         ).fetchone()
 
-    values = [float(r[0]) for r in vals_rows if r[0] is not None]
-    percentiles = None
-    if n_patients >= max(20, k * 2) and q_row and all(x is not None for x in q_row):
-        percentiles = {
-            "p10": round(float(q_row[0]), 2),
-            "p25": round(float(q_row[1]), 2),
-            "p50_median": round(float(q_row[2]), 2),
-            "p75": round(float(q_row[3]), 2),
-            "p90": round(float(q_row[4]), 2),
-            "note": "Percentiles P10-P90 only; raw single-patient MIN/MAX extremes are never exposed.",
-        }
+        percentiles = None
+        if n_patients >= max(20, k * 2) and q_row and all(x is not None for x in q_row):
+            percentiles = {
+                "p10": round(float(q_row[0]), 2),
+                "p25": round(float(q_row[1]), 2),
+                "p50_median": round(float(q_row[2]), 2),
+                "p75": round(float(q_row[3]), 2),
+                "p90": round(float(q_row[4]), 2),
+                "note": "Percentiles P10-P90 only; raw single-patient MIN/MAX extremes are never exposed.",
+            }
 
-    # Choose clinical bin edges or P10..P90 equal-width edges
-    bin_defs = _CLINICAL_LAB_BINS.get(code)
-    if bin_defs is None:
-        if percentiles and percentiles["p90"] > percentiles["p10"]:
-            lo, hi = percentiles["p10"], percentiles["p90"]
-            step = (hi - lo) / 3.0
-            e1, e2, e3, e4 = round(lo, 2), round(lo + step, 2), round(lo + 2 * step, 2), round(hi, 2)
-            bin_defs = [
-                (f"< {e1}", None, e1),
-                (f"{e1} - {e2}", e1, e2),
-                (f"{e2} - {e3}", e2, e3),
-                (f"{e3} - {e4}", e3, e4),
-                (f">= {e4}", e4, None),
-            ]
-        else:
-            bin_defs = [("All qualifying values", None, None)]
+        # Choose clinical bin edges or P10..P90 equal-width edges
+        bin_defs = _CLINICAL_LAB_BINS.get(code)
+        if bin_defs is None:
+            if percentiles and percentiles["p90"] > percentiles["p10"]:
+                lo, hi = percentiles["p10"], percentiles["p90"]
+                step = (hi - lo) / 3.0
+                e1, e2, e3, e4 = round(lo, 2), round(lo + step, 2), round(lo + 2 * step, 2), round(hi, 2)
+                bin_defs = [
+                    (f"< {e1}", None, e1),
+                    (f"{e1} - {e2}", e1, e2),
+                    (f"{e2} - {e3}", e2, e3),
+                    (f"{e3} - {e4}", e3, e4),
+                    (f">= {e4}", e4, None),
+                ]
+            else:
+                bin_defs = [("All qualifying values", None, None)]
 
+        # Perform binning directly inside DuckDB SQL to avoid pulling all values into Python
+        case_clauses: list[str] = []
+        bin_params: list[Any] = [code]
+        for idx, (_label, lo_edge, hi_edge) in enumerate(bin_defs):
+            conds: list[str] = []
+            if lo_edge is not None:
+                conds.append("v >= ?")
+                bin_params.append(lo_edge)
+            if hi_edge is not None:
+                conds.append("v < ?")
+                bin_params.append(hi_edge)
+            when_expr = " AND ".join(conds) if conds else "TRUE"
+            case_clauses.append(f"WHEN {when_expr} THEN {idx}")
+
+        case_sql = "CASE " + " ".join(case_clauses) + " ELSE -1 END"
+        binned_rows = con.execute(
+            f"""
+            WITH latest AS (
+                SELECT patient_id, ARG_MAX(numeric_value, obs_date) AS v
+                FROM observations
+                WHERE loinc_code = ?
+                  AND numeric_value IS NOT NULL
+                GROUP BY patient_id
+            ),
+            assigned AS (
+                SELECT patient_id, {case_sql} AS bin_idx
+                FROM latest
+            )
+            SELECT bin_idx, LIST(patient_id) AS pids
+            FROM assigned
+            WHERE bin_idx >= 0
+            GROUP BY bin_idx
+            """,
+            bin_params,
+        ).fetchall()
+
+    pids_by_bin: dict[int, list[str]] = {int(r[0]): r[1] for r in binned_rows}
     raw_bins: list[dict[str, Any]] = []
-    for label, lo_edge, hi_edge in bin_defs:
-        cnt = 0
-        for v in values:
-            if lo_edge is not None and v < lo_edge:
-                continue
-            if hi_edge is not None and v >= hi_edge:
-                continue
-            cnt += 1
-        raw_bins.append({"label": label, "raw_count": cnt})
+    for idx, (label, _lo, _hi) in enumerate(bin_defs):
+        bin_pids = pids_by_bin.get(idx, [])
+        mask = engine.mask_from_patient_ids(bin_pids)
+        raw_bins.append({"label": label, "raw_count": mask.bit_count(), "mask": mask})
 
     # Apply small-cell suppression (including 0) + complementary suppression so
     # subtracting visible bins from total never reveals a <k count or exact zero.
-    suppressed_indices = [i for i, b in enumerate(raw_bins) if b["raw_count"] < k]
-    if suppressed_indices:
+    suppressed_indices: set[int] = {i for i, b in enumerate(raw_bins) if b["raw_count"] < k}
+
+    def _enforce_complementary_suppression() -> None:
+        if not suppressed_indices:
+            return
         suppressed_sum = sum(raw_bins[i]["raw_count"] for i in suppressed_indices)
         while len(suppressed_indices) < 2 or suppressed_sum < k:
             candidates = [
@@ -361,13 +403,27 @@ def _safe_lab_distribution(engine: ClinicalQueryEngine, loinc_code: str) -> dict
                 break
             candidates.sort()
             chosen_count, chosen_idx = candidates[0]
-            suppressed_indices.append(chosen_idx)
+            suppressed_indices.add(chosen_idx)
             suppressed_sum += chosen_count
 
-    suppressed_set = set(suppressed_indices)
+    _enforce_complementary_suppression()
+
+    # Check every candidate visible bin against the global firewall so cross-endpoint differencing is blocked
+    visible_indices = [i for i in range(len(raw_bins)) if i not in suppressed_indices]
+    bin_decisions = engine.privacy_firewall.check_and_record_batch(
+        [raw_bins[i]["mask"] for i in visible_indices]
+    )
+    newly_suppressed = False
+    for idx, dec in zip(visible_indices, bin_decisions):
+        if not dec.allowed:
+            suppressed_indices.add(idx)
+            newly_suppressed = True
+    if newly_suppressed:
+        _enforce_complementary_suppression()
+
     safe_bins = []
     for i, b in enumerate(raw_bins):
-        if i in suppressed_set or b["raw_count"] < k:
+        if i in suppressed_indices or b["raw_count"] < k:
             safe_bins.append({"label": b["label"], "patient_count": None, "suppressed": True})
         else:
             safe_bins.append({"label": b["label"], "patient_count": b["raw_count"], "suppressed": False})
@@ -391,39 +447,43 @@ def get_research_insights(
     lab_loinc: str = "4548-4",
     top_n: int = 12,
 ) -> dict[str, Any]:
-    """Return privacy-safe aggregate clinical distributions, lab histogram, and yearly trends."""
+    """Return firewall-guarded aggregate clinical distributions, lab histogram, and yearly trends."""
     k = engine.threshold
     n_total = engine.universe_size
     meta = engine.get_metadata()
     date_shift_on = meta.get("date_shift_enabled") == "true"
+    fetch_lim = min(top_n * 2, 40)
 
     with engine._connect() as con:
         cond_rows = con.execute(
             """
-            SELECT snomed_code, ANY_VALUE(description) AS description, COUNT(DISTINCT patient_id) AS n
+            SELECT snomed_code, ANY_VALUE(description) AS description,
+                   LIST(DISTINCT patient_id) AS pids
             FROM conditions
             GROUP BY snomed_code
             HAVING COUNT(DISTINCT patient_id) >= ?
                AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
-            ORDER BY n DESC
+            ORDER BY COUNT(DISTINCT patient_id) DESC
             LIMIT ?
             """,
-            [k, n_total, n_total, k, top_n],
+            [k, n_total, n_total, k, fetch_lim],
         ).fetchall()
 
         med_rows = con.execute(
             """
-            SELECT generic_name, COUNT(DISTINCT patient_id) AS n, COUNT(*) AS rx_rows
+            SELECT generic_name, COUNT(*) AS rx_rows, LIST(DISTINCT patient_id) AS pids
             FROM medications
             GROUP BY generic_name
             HAVING COUNT(DISTINCT patient_id) >= ?
                AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
-            ORDER BY n DESC
+            ORDER BY COUNT(DISTINCT patient_id) DESC
             LIMIT ?
             """,
-            [k, n_total, n_total, k, top_n],
+            [k, n_total, n_total, k, fetch_lim],
         ).fetchall()
 
+        # Dropdown options do not disclose exact counts (only qualifying LOINC labels);
+        # counts are checked through the firewall when a lab is selected.
         lab_catalog_rows = con.execute(
             """
             SELECT loinc_code, ANY_VALUE(description) AS description,
@@ -449,23 +509,26 @@ def get_research_insights(
             [max(k, 10), n_total, n_total, k],
         ).fetchall()
 
-        # Yearly de-identified activity trends (strictly years with >= k distinct patients)
+        # Yearly de-identified activity trends with per-year patient sets for firewall checks
         yearly_rows = con.execute(
             """
             WITH obs_y AS (
-                SELECT CAST(EXTRACT(YEAR FROM obs_date) AS INTEGER) AS yr, COUNT(DISTINCT patient_id) AS obs_pts
+                SELECT CAST(EXTRACT(YEAR FROM obs_date) AS INTEGER) AS yr,
+                       LIST(DISTINCT patient_id) AS obs_pids
                 FROM observations
                 WHERE obs_date IS NOT NULL
                 GROUP BY yr
             ),
             med_y AS (
-                SELECT CAST(EXTRACT(YEAR FROM start_date) AS INTEGER) AS yr, COUNT(DISTINCT patient_id) AS med_pts
+                SELECT CAST(EXTRACT(YEAR FROM start_date) AS INTEGER) AS yr,
+                       LIST(DISTINCT patient_id) AS med_pids
                 FROM medications
                 WHERE start_date IS NOT NULL
                 GROUP BY yr
             ),
             dx_y AS (
-                SELECT CAST(EXTRACT(YEAR FROM start_date) AS INTEGER) AS yr, COUNT(DISTINCT patient_id) AS dx_pts
+                SELECT CAST(EXTRACT(YEAR FROM start_date) AS INTEGER) AS yr,
+                       LIST(DISTINCT patient_id) AS dx_pids
                 FROM conditions
                 WHERE start_date IS NOT NULL
                 GROUP BY yr
@@ -475,47 +538,87 @@ def get_research_insights(
             )
             SELECT
                 y.yr,
-                COALESCE(o.obs_pts, 0) AS obs_pts,
-                COALESCE(m.med_pts, 0) AS med_pts,
-                COALESCE(d.dx_pts, 0) AS dx_pts
+                o.obs_pids,
+                m.med_pids,
+                d.dx_pids
             FROM years y
             LEFT JOIN obs_y o ON o.yr = y.yr
             LEFT JOIN med_y m ON m.yr = y.yr
             LEFT JOIN dx_y d ON d.yr = y.yr
-            WHERE COALESCE(o.obs_pts, 0) >= ?
-              AND (? - COALESCE(o.obs_pts, 0) = 0 OR ? - COALESCE(o.obs_pts, 0) >= ?)
+            WHERE len(COALESCE(o.obs_pids, [])) >= ?
+              AND (? - len(COALESCE(o.obs_pids, [])) = 0 OR ? - len(COALESCE(o.obs_pids, [])) >= ?)
             ORDER BY y.yr DESC
             LIMIT 15
             """,
             [k, n_total, n_total, k],
         ).fetchall()
 
-    # Suppress any med_pts or dx_pts cell below k in the yearly trend table
-    yearly_trends = []
-    for yr, obs_pts, med_pts, dx_pts in reversed(yearly_rows):
-        yearly_trends.append(
-            {
-                "year": int(yr),
-                "observation_patients": int(obs_pts),
-                "medication_patients": int(med_pts) if _is_count_safe(int(med_pts), n_total, k) else None,
-                "condition_patients": int(dx_pts) if _is_count_safe(int(dx_pts), n_total, k) else None,
-            }
-        )
+    # Batch-check all disclosed condition, medication, and yearly cohort masks under one firewall lock
+    ordered_years = list(reversed(yearly_rows))
+    batch_masks: list[int] = []
+    batch_masks.extend(engine.mask_from_patient_ids(r[2]) for r in cond_rows)
+    batch_masks.extend(engine.mask_from_patient_ids(r[2]) for r in med_rows)
+    for _yr, obs_pids, med_pids, dx_pids in ordered_years:
+        batch_masks.append(engine.mask_from_patient_ids(obs_pids or []))
+        batch_masks.append(engine.mask_from_patient_ids(med_pids or []))
+        batch_masks.append(engine.mask_from_patient_ids(dx_pids or []))
+
+    decisions = engine.privacy_firewall.check_and_record_batch(batch_masks)
+    pos = 0
+
+    condition_distribution: list[dict[str, Any]] = []
+    for r in cond_rows:
+        dec = decisions[pos]
+        pos += 1
+        if dec.allowed and dec.patient_count is not None and len(condition_distribution) < top_n:
+            condition_distribution.append(
+                {
+                    "snomed_code": r[0],
+                    "description": r[1],
+                    "patient_count": dec.patient_count,
+                    "prevalence_pct": round((dec.patient_count / max(n_total, 1)) * 100.0, 1),
+                }
+            )
+
+    medication_distribution: list[dict[str, Any]] = []
+    for r in med_rows:
+        dec = decisions[pos]
+        pos += 1
+        if dec.allowed and dec.patient_count is not None and len(medication_distribution) < top_n:
+            medication_distribution.append(
+                {
+                    "generic_name": r[0],
+                    "patient_count": dec.patient_count,
+                    "prescription_rows": int(r[1]),
+                    "prevalence_pct": round((dec.patient_count / max(n_total, 1)) * 100.0, 1),
+                }
+            )
+
+    yearly_trends: list[dict[str, Any]] = []
+    for yr, _obs_pids, _med_pids, _dx_pids in ordered_years:
+        dec_obs, dec_med, dec_dx = decisions[pos], decisions[pos + 1], decisions[pos + 2]
+        pos += 3
+        if dec_obs.allowed and dec_obs.patient_count is not None:
+            yearly_trends.append(
+                {
+                    "year": int(yr),
+                    "observation_patients": dec_obs.patient_count,
+                    "medication_patients": dec_med.patient_count if dec_med.allowed else None,
+                    "condition_patients": dec_dx.patient_count if dec_dx.allowed else None,
+                }
+            )
 
     available_labs = [
         {
             "loinc_code": r[0],
             "description": r[1],
             "canonical_unit": r[2],
-            "patient_count": int(r[3]),
         }
         for r in lab_catalog_rows
     ]
     selected_code = lab_loinc.strip()
-    if available_labs and not any(item["loinc_code"] == selected_code for item in available_labs):
-        # Still honor explicit request (it will suppress cleanly if <k), else default if empty
-        if not selected_code:
-            selected_code = available_labs[0]["loinc_code"]
+    if available_labs and not selected_code:
+        selected_code = available_labs[0]["loinc_code"]
 
     return {
         "privacy_threshold": k,
@@ -525,24 +628,8 @@ def get_research_insights(
             if date_shift_on
             else "Date shifting is disabled for this database."
         ),
-        "condition_distribution": [
-            {
-                "snomed_code": r[0],
-                "description": r[1],
-                "patient_count": int(r[2]),
-                "prevalence_pct": round((int(r[2]) / max(n_total, 1)) * 100.0, 1),
-            }
-            for r in cond_rows
-        ],
-        "medication_distribution": [
-            {
-                "generic_name": r[0],
-                "patient_count": int(r[1]),
-                "prescription_rows": int(r[2]),
-                "prevalence_pct": round((int(r[1]) / max(n_total, 1)) * 100.0, 1),
-            }
-            for r in med_rows
-        ],
+        "condition_distribution": condition_distribution,
+        "medication_distribution": medication_distribution,
         "available_labs": available_labs,
         "lab_distribution": _safe_lab_distribution(engine, selected_code),
         "yearly_trends": yearly_trends,

@@ -207,15 +207,44 @@ GLOBAL_UNIT_ALIASES: dict[str, str] = {
 }
 
 
-_SAFE_UNIT_TOKEN_RE = re.compile(r"^[A-Za-z0-9/%{}\[\]_.\-*^() ]{1,20}$")
+_KNOWN_UNIT_TOKENS: frozenset[str] = frozenset(
+    {
+        "%", "percent", "cm", "m", "in", "kg", "g", "mg", "lb", "c", "f", "cel",
+        "pg", "fl", "mmhg", "bpm", "years", "months", "days", "s", "ms", "score",
+        "mmol/l", "mmol/mol", "mg/dl", "g/dl", "g/l", "u/l", "iu/l", "[iu]/l",
+        "ml/min", "ml/min/1.73m2", "ml/min/{1.73_m2}", "[in_i]", "[lb_av]", "[degf]",
+        "{score}", "mm[hg]", "/min", "kg/m2", "10*3/ul", "10*6/ul", "meq/l",
+    }
+)
+# Only allow compact UCUM-like symbolic tokens with NO spaces (rejects names/addresses like "John Smith")
+_STRICT_UCUM_SYMBOL_RE = re.compile(r"^[A-Za-z0-9{}\[\]_.\-*^]*[/%{}\[\]*^][A-Za-z0-9/%{}\[\]_.\-*^]{0,19}$")
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+_SSN_LIKE_RE = re.compile(r"\d{3}-\d{2}-\d{4}")
+_UUID_LIKE_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def sanitize_unit_label(raw_unit: str | None) -> str:
-    """Return a short safe UCUM-like unit label for logs, redacting arbitrary/unexpected text."""
+    """Return a safe UCUM unit token for logs, redacting prose, names, SSNs, or unexpected text."""
     cleaned = (raw_unit or "").strip()
     if not cleaned:
         return "<blank>"
-    if _SAFE_UNIT_TOKEN_RE.match(cleaned) and not re.search(r"\d{3}-\d{2}-\d{4}", cleaned):
+    if _SSN_LIKE_RE.search(cleaned) or _UUID_LIKE_RE.search(cleaned):
+        return "<redacted>"
+    if cleaned.lower() in _KNOWN_UNIT_TOKENS:
+        return cleaned
+    if len(cleaned) <= 20 and " " not in cleaned and _STRICT_UCUM_SYMBOL_RE.match(cleaned):
+        return cleaned
+    return "<redacted>"
+
+
+def sanitize_code_label(raw_code: str | None) -> str:
+    """Return a safe clinical code token (SNOMED/RxNorm/LOINC) for quarantine context, redacting PII-like text."""
+    cleaned = (raw_code or "").strip()
+    if not cleaned:
+        return "<blank>"
+    if _SSN_LIKE_RE.search(cleaned) or _UUID_LIKE_RE.search(cleaned):
+        return "<redacted>"
+    if _SAFE_CODE_RE.match(cleaned):
         return cleaned
     return "<redacted>"
 
@@ -293,6 +322,7 @@ def normalize_observation_unit(
     rule = LOINC_UNIT_RULES.get(loinc_code)
     unit_key = unit_str.lower()
     safe_unit = sanitize_unit_label(unit_str)
+    safe_loinc = sanitize_code_label(loinc_code)
 
     if rule is not None:
         if not unit_str:
@@ -302,7 +332,7 @@ def normalize_observation_unit(
                 None,
                 "rejected",
                 "MISSING_LAB_UNIT",
-                f"Numeric lab {loinc_code} is missing required unit (expected {rule.canonical_unit})",
+                f"Numeric lab {safe_loinc} is missing required unit (expected {rule.canonical_unit})",
             )
         converter_entry = rule.converters.get(unit_key)
         if converter_entry is None:
@@ -312,7 +342,7 @@ def normalize_observation_unit(
                 None,
                 "rejected",
                 "INCOMPATIBLE_LAB_UNIT",
-                f"Unit {safe_unit!r} is incompatible with LOINC {loinc_code} (expected {rule.canonical_unit})",
+                f"Unit {safe_unit!r} is incompatible with LOINC {safe_loinc} (expected {rule.canonical_unit})",
             )
         convert_fn, action = converter_entry
         converted = convert_fn(numeric_val)
@@ -324,7 +354,7 @@ def normalize_observation_unit(
                 None,
                 "rejected",
                 "IMPLAUSIBLE_LAB_VALUE",
-                f"Normalized value {converted} {rule.canonical_unit} below plausible minimum ({rule.min_plausible})",
+                f"Normalized value for LOINC {safe_loinc} is below plausible minimum ({rule.min_plausible} {rule.canonical_unit})",
             )
         if rule.max_plausible is not None and converted > rule.max_plausible:
             return UnitNormalizationResult(
@@ -333,7 +363,7 @@ def normalize_observation_unit(
                 None,
                 "rejected",
                 "IMPLAUSIBLE_LAB_VALUE",
-                f"Normalized value {converted} {rule.canonical_unit} above plausible maximum ({rule.max_plausible})",
+                f"Normalized value for LOINC {safe_loinc} exceeds plausible maximum ({rule.max_plausible} {rule.canonical_unit})",
             )
 
         return UnitNormalizationResult(

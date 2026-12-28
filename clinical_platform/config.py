@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 # Privacy thresholds
 SMALL_CELL_THRESHOLD: int = 10
@@ -10,7 +10,7 @@ DATE_SHIFT_MAX_DAYS: int = 180  # Per-patient symmetric shift in [-180, +180] ex
 
 # Plausible calendar date window for synthetic & clinical historical records
 MIN_PLAUSIBLE_DATE: date = date(1850, 1, 1)
-MAX_PLAUSIBLE_DATE: date = date(2027, 12, 31)
+MAX_PLAUSIBLE_DATE: date = date.today() + timedelta(days=365)
 
 # Required CSV filenames and their required columns
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {

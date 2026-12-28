@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import secrets
 import tempfile
 import time
 from collections import Counter
@@ -58,6 +60,7 @@ def run_pipeline(
         for name in ("patients", "conditions", "medications", "observations")
     }
     pii_probes: dict[str, set[str]] = {
+        "raw_patient_id_all": set(),
         "raw_patient_id": set(),
         "raw_encounter_id": set(),
         "raw_payer_id": set(),
@@ -131,10 +134,7 @@ def run_pipeline(
                     (tbl_name, f"quarantine_{rule_code.lower()}", "quarantined", f"Quarantined rows failing rule {rule_code}")
                 ] = count
 
-        tmp_db = db_path.with_suffix(db_path.suffix + ".tmp")
-        if tmp_db.exists():
-            tmp_db.unlink()
-
+        tmp_db = db_path.parent / f".{db_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         con = duckdb.connect(str(tmp_db))
         try:
             load_staged_tables(con, staged, norm_counts)
@@ -149,7 +149,13 @@ def run_pipeline(
             pii_audit["salt_persisted_in_db"] = False
             pii_audit["small_cell_threshold"] = SMALL_CELL_THRESHOLD
             if not pii_audit["passed"]:
-                raise RuntimeError(f"PII leak audit failed: {pii_audit['leak_details']}")
+                raise RuntimeError(
+                    "PII leak audit failed: "
+                    f"leaks_found={pii_audit['leaks_found']}, "
+                    f"probe_leaks={pii_audit['leak_details']}, "
+                    f"prohibited_columns={pii_audit['prohibited_columns_found']}, "
+                    f"regex_hits={pii_audit['regex_pattern_hits']}"
+                )
 
             deltas = [info[3] for info in registry.values()]
             date_shift_proof = build_date_shift_proof(con, trackers, deltas, enable_date_shift)
@@ -165,7 +171,18 @@ def run_pipeline(
                 date_shift_proof=date_shift_proof,
                 data_quality_score=quality_score,
             )
-        finally:
+            meta_scan = scan_database_for_pii(con, pii_probes, tables=["pipeline_metadata"])
+            if not meta_scan["passed"]:
+                raise RuntimeError(
+                    f"Metadata PII audit failed: leaks_found={meta_scan['leaks_found']}, "
+                    f"regex_hits={meta_scan['regex_pattern_hits']}"
+                )
+        except Exception:
+            con.close()
+            tmp_db.unlink(missing_ok=True)
+            tmp_db.with_name(tmp_db.name + ".wal").unlink(missing_ok=True)
+            raise
+        else:
             con.close()
 
         tmp_db.replace(db_path)

@@ -61,7 +61,8 @@ def test_pii_scanner_actively_detects_prohibited_columns_ssns_uuids_and_probes()
         con.execute("INSERT INTO patients VALUES ('PAT_abc', '999-11-2222')")
         con.execute("CREATE TABLE observations (patient_id VARCHAR, text_value VARCHAR)")
         con.execute(
-            "INSERT INTO observations VALUES ('PAT_abc', 'Leaked UUID 550e8400-e29b-41d4-a716-446655440000 and AliceProbe')"
+            "INSERT INTO observations VALUES ('PAT_abc', "
+            "'Leaked UUID 550e8400-e29b-41d4-a716-446655440000, lowercased aliceprobe, and user@hospital.org')"
         )
         res = scan_database_for_pii(
             con,
@@ -73,8 +74,10 @@ def test_pii_scanner_actively_detects_prohibited_columns_ssns_uuids_and_probes()
     assert res["passed"] is False
     assert res["schema_check_passed"] is False
     assert res["regex_pattern_scan_passed"] is False
-    assert res["leaks_found"] >= 4
+    assert res["leaks_found"] >= 5
     assert any(c["column"] == "SSN" for c in res["prohibited_columns_found"])
+    assert any(d["pii_category"] == "first_name" for d in res["leak_details"])
     patterns = {h["pattern"] for h in res["regex_pattern_hits"]}
     assert "raw_ssn_pattern" in patterns
     assert "raw_uuid_pattern" in patterns
+    assert "raw_email_pattern" in patterns

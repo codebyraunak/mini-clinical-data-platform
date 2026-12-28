@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,7 +38,7 @@ except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
 import duckdb
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from clinical_platform import __version__
 from clinical_platform.config import (
@@ -48,6 +49,7 @@ from clinical_platform.config import (
     SMALL_CELL_THRESHOLD,
     T2D_SNOMED_CODE,
 )
+from clinical_platform.normalizers.drugs import normalize_drug_name
 
 ComparisonOp = Literal[">", ">=", "<", "<=", "="]
 RelativeTiming = Literal["any", "after", "on_or_after", "before"]
@@ -160,11 +162,18 @@ class LabFilter(BaseModel):
 
     loinc_code: str = Field(..., min_length=1, max_length=64, description="LOINC observation code, e.g. '4548-4'")
     operator: ComparisonOp = Field(default=">", description="Comparison operator against canonical value")
-    value: float = Field(..., description="Threshold value in canonical lab units")
+    value: float = Field(..., allow_inf_nan=False, description="Finite threshold value in canonical lab units")
     relative_to_first_medication: RelativeTiming = Field(
         default="any",
         description="Timing relative to earliest medication start date ('after' means strictly later calendar day)",
     )
+
+    @field_validator("value")
+    @classmethod
+    def _finite_value(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("Lab threshold value must be a finite number")
+        return v
 
 
 class CohortQuery(BaseModel):
@@ -293,9 +302,9 @@ class QueryPrivacyFirewall:
             if not isinstance(data, dict) or not isinstance(data.get("history_hex", []), list):
                 self._state_corrupted = True
                 return
+            # Fail closed on unexpected build_id mismatch instead of silently resetting history
             if data.get("build_id", "") != self.build_id:
-                self._history = []
-                self._pinned_count = 0
+                self._state_corrupted = True
                 return
             raw_hex = data.get("history_hex", [])
             parsed: list[int] = []
@@ -366,42 +375,66 @@ class QueryPrivacyFirewall:
             self._save_to_disk_unlocked()
             return True
 
-    def check_and_record(self, member_mask: int) -> QueryDecision:
-        count = member_mask.bit_count()
+    def _has_triangulation_risk_unlocked(self, member_mask: int) -> bool:
+        """Exact full-history 3-query triangulation check using algebraic bitmask pre-filters.
 
-        # 1. Small-cell suppression floor (including 0 to prevent presence/absence probing)
-        if count < self.threshold:
-            return QueryDecision(
-                allowed=False,
-                status="SUPPRESSED_SMALL_CELL",
-                patient_count=None,
-                threshold=self.threshold,
-                message=(
-                    f"Query refused: cohort count is below the privacy threshold (k={self.threshold}). "
-                    "Counts under 10 (including 0) are suppressed to prevent singling out individuals."
-                ),
-            )
+        Strictly equivalent to checking all pairs (a, b) across the ENTIRE recorded history
+        (never truncated to a fixed sliding window), while pre-filtering necessary bitmask
+        conditions in O(H) so runtime stays sub-millisecond even at max_history=2048.
+        """
+        k = self.threshold
+        history = self._history
+        if len(history) < 2:
+            return False
 
-        # 2. Complement-to-universe guard (blocks queries excluding 1..(k-1) from total population N)
-        if self.universe_size >= self.threshold:
-            excluded = self.universe_size - count
-            if 0 < excluded < self.threshold:
-                return QueryDecision(
-                    allowed=False,
-                    status="BLOCKED_COMPLEMENT_DISCLOSURE",
-                    patient_count=None,
-                    threshold=self.threshold,
-                    message=(
-                        f"Query refused: excluding fewer than {self.threshold} patients from the total "
-                        "population would reveal excluded individuals by subtraction."
-                    ),
-                )
+        # Case 1: (a | b) ⊂ m with 0 < |m \ (a | b)| < k => a ⊂ m and b ⊂ m
+        subsets_of_m = [h for h in history if (h & ~member_mask) == 0]
+        for i in range(len(subsets_of_m)):
+            s_a = subsets_of_m[i]
+            for j in range(i + 1, len(subsets_of_m)):
+                union_ab = s_a | subsets_of_m[j]
+                if 0 < (member_mask & ~union_ab).bit_count() < k:
+                    return True
 
-        # 3. Persisted global pairwise differencing & 3-query triangulation guard (fail-closed)
-        with self._locked_state():
-            self._load_from_disk_unlocked()
-            if self._state_corrupted:
-                return QueryDecision(
+        # Case 2: m ⊂ (a | b) with 0 < |(a | b) \ m| < k => |a \ m| < k and |b \ m| < k
+        almost_in_m = [h for h in history if (h & ~member_mask).bit_count() < k]
+        for i in range(len(almost_in_m)):
+            s_a = almost_in_m[i]
+            for j in range(i + 1, len(almost_in_m)):
+                union_ab = s_a | almost_in_m[j]
+                if (member_mask & ~union_ab) == 0 and 0 < (union_ab & ~member_mask).bit_count() < k:
+                    return True
+
+        # Case 3: (base | m) ⊂ target with 0 < |target \ (base | m)| < k => m ⊂ target and base ⊂ target
+        supersets_of_m = [h for h in history if (member_mask & ~h) == 0]
+        for target in supersets_of_m:
+            for base in history:
+                if base == target:
+                    continue
+                if (base & ~target) == 0:
+                    union_bm = base | member_mask
+                    if 0 < (target & ~union_bm).bit_count() < k:
+                        return True
+
+        # Case 4: target ⊂ (base | m) with 0 < |(base | m) \ target| < k => |m \ target| < k and |base \ target| < k
+        almost_sup_of_m = [h for h in history if (member_mask & ~h).bit_count() < k]
+        for target in almost_sup_of_m:
+            for base in history:
+                if base == target:
+                    continue
+                if (base & ~target).bit_count() < k:
+                    union_bm = base | member_mask
+                    if (target & ~union_bm) == 0 and 0 < (union_bm & ~target).bit_count() < k:
+                        return True
+
+        return False
+
+    def _evaluate_unlocked(self, member_mask: int) -> tuple[QueryDecision, bool]:
+        """Evaluate one mask against loaded history; returns (decision, history_mutated)."""
+        # 1. Fail closed BEFORE inspecting count/complement so corrupted state never acts as a size oracle
+        if self._state_corrupted:
+            return (
+                QueryDecision(
                     allowed=False,
                     status="BLOCKED_STATE_ERROR",
                     patient_count=None,
@@ -410,77 +443,30 @@ class QueryPrivacyFirewall:
                         "Query refused: persisted privacy history file could not be verified. "
                         "Failing closed until the database is rebuilt."
                     ),
-                )
+                ),
+                False,
+            )
 
-            for prev in self._history:
-                if prev == member_mask:
-                    return QueryDecision(
+        count = member_mask.bit_count()
+
+        # 2. Exact repeat of a previously disclosed cohort is always safe (even at history capacity)
+        for prev in self._history:
+            if prev == member_mask:
+                return (
+                    QueryDecision(
                         allowed=True,
                         status="OK",
                         patient_count=count,
                         threshold=self.threshold,
                         message="Aggregate cohort count meets privacy threshold.",
-                    )
+                    ),
+                    False,
+                )
 
-            for prev in self._history:
-                sym_diff = (prev ^ member_mask).bit_count()
-                added = (member_mask & ~prev).bit_count()
-                removed = (prev & ~member_mask).bit_count()
-                if (
-                    (0 < sym_diff < self.threshold)
-                    or (added == 0 and 0 < removed < self.threshold)
-                    or (removed == 0 and 0 < added < self.threshold)
-                ):
-                    return QueryDecision(
-                        allowed=False,
-                        status="BLOCKED_DIFFERENCING_RISK",
-                        patient_count=None,
-                        threshold=self.threshold,
-                        message=(
-                            "Query refused: comparing this result with a previously answered query "
-                            f"would isolate fewer than {self.threshold} patients."
-                        ),
-                    )
-
-            recent = self._history[: self._pinned_count] + self._history[self._pinned_count :][-24:]
-            for i in range(len(recent)):
-                s_a = recent[i]
-                for j in range(i + 1, len(recent)):
-                    s_b = recent[j]
-                    union_ab = s_a | s_b
-                    if (
-                        ((union_ab & ~member_mask) == 0 and 0 < (member_mask & ~union_ab).bit_count() < self.threshold)
-                        or ((member_mask & ~union_ab) == 0 and 0 < (union_ab & ~member_mask).bit_count() < self.threshold)
-                    ):
-                        return QueryDecision(
-                            allowed=False,
-                            status="BLOCKED_DIFFERENCING_RISK",
-                            patient_count=None,
-                            threshold=self.threshold,
-                            message=(
-                                "Query refused: combining this result with previously answered queries "
-                                f"would triangulate fewer than {self.threshold} patients."
-                            ),
-                        )
-                    for base, target in ((s_a, s_b), (s_b, s_a)):
-                        union_bm = base | member_mask
-                        if (
-                            ((union_bm & ~target) == 0 and 0 < (target & ~union_bm).bit_count() < self.threshold)
-                            or ((target & ~union_bm) == 0 and 0 < (union_bm & ~target).bit_count() < self.threshold)
-                        ):
-                            return QueryDecision(
-                                allowed=False,
-                                status="BLOCKED_DIFFERENCING_RISK",
-                                patient_count=None,
-                                threshold=self.threshold,
-                                message=(
-                                    "Query refused: combining this result with previously answered queries "
-                                    f"would triangulate fewer than {self.threshold} patients."
-                                ),
-                            )
-
-            if len(self._history) >= self.max_history:
-                return QueryDecision(
+        # 3. Fail closed at history capacity BEFORE inspecting count/complement (no size oracle when full)
+        if len(self._history) >= self.max_history:
+            return (
+                QueryDecision(
                     allowed=False,
                     status="BLOCKED_HISTORY_CAPACITY",
                     patient_count=None,
@@ -489,28 +475,123 @@ class QueryPrivacyFirewall:
                         f"Query refused: global privacy history reached its safe ceiling ({self.max_history} unique cohorts). "
                         "Older disclosures are never silently evicted."
                     ),
+                ),
+                False,
+            )
+
+        # 4. Small-cell suppression floor (including 0 to prevent presence/absence probing)
+        if count < self.threshold:
+            return (
+                QueryDecision(
+                    allowed=False,
+                    status="SUPPRESSED_SMALL_CELL",
+                    patient_count=None,
+                    threshold=self.threshold,
+                    message=(
+                        f"Query refused: cohort count is below the privacy threshold (k={self.threshold}). "
+                        "Counts under 10 (including 0) are suppressed to prevent singling out individuals."
+                    ),
+                ),
+                False,
+            )
+
+        # 5. Complement-to-universe guard (blocks queries excluding 1..(k-1) from total population N)
+        if self.universe_size >= self.threshold:
+            excluded = self.universe_size - count
+            if 0 < excluded < self.threshold:
+                return (
+                    QueryDecision(
+                        allowed=False,
+                        status="BLOCKED_COMPLEMENT_DISCLOSURE",
+                        patient_count=None,
+                        threshold=self.threshold,
+                        message=(
+                            f"Query refused: excluding fewer than {self.threshold} patients from the total "
+                            "population would reveal excluded individuals by subtraction."
+                        ),
+                    ),
+                    False,
                 )
 
-            self._history.append(member_mask)
-            self._save_to_disk_unlocked()
+        # 6. Pairwise differencing across full recorded history
+        for prev in self._history:
+            sym_diff = (prev ^ member_mask).bit_count()
+            if 0 < sym_diff < self.threshold:
+                return (
+                    QueryDecision(
+                        allowed=False,
+                        status="BLOCKED_DIFFERENCING_RISK",
+                        patient_count=None,
+                        threshold=self.threshold,
+                        message=(
+                            "Query refused: comparing this result with a previously answered query "
+                            f"would isolate fewer than {self.threshold} patients."
+                        ),
+                    ),
+                    False,
+                )
 
-        return QueryDecision(
-            allowed=True,
-            status="OK",
-            patient_count=count,
-            threshold=self.threshold,
-            message="Aggregate cohort count meets privacy threshold.",
+        # 7. Exact full-history 3-query triangulation check
+        if self._has_triangulation_risk_unlocked(member_mask):
+            return (
+                QueryDecision(
+                    allowed=False,
+                    status="BLOCKED_DIFFERENCING_RISK",
+                    patient_count=None,
+                    threshold=self.threshold,
+                    message=(
+                        "Query refused: combining this result with previously answered queries "
+                        f"would triangulate fewer than {self.threshold} patients."
+                    ),
+                ),
+                False,
+            )
+
+        self._history.append(member_mask)
+        return (
+            QueryDecision(
+                allowed=True,
+                status="OK",
+                patient_count=count,
+                threshold=self.threshold,
+                message="Aggregate cohort count meets privacy threshold.",
+            ),
+            True,
         )
+
+    def check_and_record(self, member_mask: int) -> QueryDecision:
+        with self._locked_state():
+            self._load_from_disk_unlocked()
+            decision, mutated = self._evaluate_unlocked(member_mask)
+            if mutated:
+                self._save_to_disk_unlocked()
+            return decision
+
+    def check_and_record_batch(self, member_masks: list[int]) -> list[QueryDecision]:
+        """Evaluate and persist a batch of aggregate cohort masks under a single lock acquisition."""
+        if not member_masks:
+            return []
+        with self._locked_state():
+            self._load_from_disk_unlocked()
+            decisions: list[QueryDecision] = []
+            any_mutated = False
+            for mask in member_masks:
+                decision, mutated = self._evaluate_unlocked(mask)
+                decisions.append(decision)
+                any_mutated = any_mutated or mutated
+            if any_mutated:
+                self._save_to_disk_unlocked()
+            return decisions
 
 
 class QueryAuditLog:
-    """Persisted non-PII JSONL audit log of aggregate query outcomes (including blocked attempts)."""
+    """Bounded, persisted non-PII JSONL audit log of aggregate query outcomes (including blocked attempts)."""
 
     def __init__(self, log_path: Path | None, *, build_id: str = "", max_entries: int = 500) -> None:
         self.log_path = log_path
         self.lock_path = log_path.with_suffix(".lock") if log_path is not None else None
         self.build_id = build_id
-        self.max_entries = max_entries
+        self.max_entries = max(10, max_entries)
         self._lock = threading.Lock()
 
     def record(
@@ -531,11 +612,39 @@ class QueryAuditLog:
             "filter_summary": filter_summary[:240],
             "disclosed_count": decision.patient_count if decision.allowed else None,
         }
+        new_line = json.dumps(entry)
         with self._lock:
             with cross_platform_file_lock(self.lock_path):
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.log_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(entry) + "\n")
+                existing: list[str] = []
+                if self.log_path.is_file():
+                    try:
+                        existing = [
+                            ln for ln in self.log_path.read_text(encoding="utf-8").splitlines() if ln.strip()
+                        ]
+                    except OSError:
+                        existing = []
+                if len(existing) >= self.max_entries:
+                    # Atomically roll log to retain the most recent max_entries records
+                    trimmed = existing[-(self.max_entries - 1) :] + [new_line]
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=".qa_", suffix=".tmp", dir=str(self.log_path.parent)
+                    )
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            handle.write("\n".join(trimmed) + "\n")
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.replace(tmp_name, self.log_path)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+                else:
+                    with self.log_path.open("a", encoding="utf-8") as handle:
+                        handle.write(new_line + "\n")
 
     def summarize(self, limit: int = 40) -> dict[str, Any]:
         if self.log_path is None or self.lock_path is None or not self.log_path.is_file():
@@ -550,7 +659,7 @@ class QueryAuditLog:
         with self._lock:
             with cross_platform_file_lock(self.lock_path):
                 try:
-                    for line in self.log_path.read_text(encoding="utf-8").splitlines():
+                    for line in self.log_path.read_text(encoding="utf-8").splitlines()[-self.max_entries :]:
                         line = line.strip()
                         if not line:
                             continue
@@ -602,6 +711,8 @@ class ClinicalQueryEngine:
         if not self.db_path.is_file():
             raise FileNotFoundError(f"Clinical database not found: {self.db_path}")
         self.threshold = small_cell_threshold
+        self._meta_cache: dict[str, str] | None = None
+        self._audit_summary_cache: dict[str, Any] | None = None
         self._patient_index = self._load_opaque_patient_index()
         meta = self.get_metadata()
         self.build_id = meta.get("build_id", "")
@@ -621,11 +732,21 @@ class ClinicalQueryEngine:
             self.db_path.parent / f"{self.db_path.name}.query_audit.jsonl",
             build_id=self.build_id,
         )
-        self._seed_headline_cohort()
+        self._seed_headline_cohorts()
 
     @property
     def universe_size(self) -> int:
         return len(self._patient_index)
+
+    def mask_from_patient_ids(self, patient_ids: Iterable[str]) -> int:
+        """Convert an iterable of pseudonymous patient_ids into an opaque membership bitmask."""
+        mask = 0
+        index = self._patient_index
+        for pid in patient_ids:
+            idx = index.get(pid)
+            if idx is not None:
+                mask |= 1 << idx
+        return mask
 
     @staticmethod
     def _headline_query() -> CohortQuery:
@@ -643,10 +764,27 @@ class ClinicalQueryEngine:
             ),
         )
 
-    def _seed_headline_cohort(self) -> None:
-        """Pre-register the headline research cohort so earlier queries cannot block it."""
+    def _seed_headline_cohorts(self) -> None:
+        """Pre-register the headline cohort (and Overview funnel stages when capacity allows)."""
         headline_mask = self._matching_patient_mask(self._headline_query())
         self.privacy_firewall.seed_pinned(headline_mask)
+        if self.privacy_firewall.max_history >= 10:
+            for q in (
+                CohortQuery(),
+                CohortQuery(diagnosis=DiagnosisFilter(snomed_code=T2D_SNOMED_CODE)),
+                CohortQuery(
+                    diagnosis=DiagnosisFilter(snomed_code=T2D_SNOMED_CODE),
+                    medication=MedicationFilter(generic_name=METFORMIN_GENERIC),
+                ),
+                CohortQuery(
+                    diagnosis=DiagnosisFilter(snomed_code=T2D_SNOMED_CODE),
+                    medication=MedicationFilter(
+                        generic_name=METFORMIN_GENERIC,
+                        min_age_at_first_start=ADULT_MIN_AGE_YEARS,
+                    ),
+                ),
+            ):
+                self.privacy_firewall.seed_pinned(self._matching_patient_mask(q))
 
     def _connect(self) -> duckdb.DuckDBPyConnection:
         return duckdb.connect(str(self.db_path), read_only=True)
@@ -681,10 +819,18 @@ class ClinicalQueryEngine:
             med = query.medication
             med_conds: list[str] = []
             if med.generic_name and med.generic_name.strip():
-                token = med.generic_name.strip().lower()
-                med_conds.append("(generic_name = ? OR instr(ingredient_tokens, ?) > 0)")
-                params.append(token)
-                params.append(f"|{token}|")
+                raw_med = med.generic_name.strip()
+                norm_med = normalize_drug_name(raw_med).generic_name or raw_med.lower()
+                raw_lower = raw_med.lower()
+                if norm_med != raw_lower:
+                    med_conds.append(
+                        "(generic_name = ? OR instr(ingredient_tokens, ?) > 0 "
+                        "OR generic_name = ? OR instr(ingredient_tokens, ?) > 0)"
+                    )
+                    params.extend([raw_lower, f"|{raw_lower}|", norm_med, f"|{norm_med}|"])
+                else:
+                    med_conds.append("(generic_name = ? OR instr(ingredient_tokens, ?) > 0)")
+                    params.extend([raw_lower, f"|{raw_lower}|"])
             if med.rxnorm_code and med.rxnorm_code.strip():
                 med_conds.append("rxnorm_code = ?")
                 params.append(med.rxnorm_code.strip())
@@ -753,12 +899,7 @@ class ClinicalQueryEngine:
         with self._connect() as con:
             rows = con.execute(sql, params).fetchall()
 
-        mask = 0
-        for (pid,) in rows:
-            idx = self._patient_index.get(pid)
-            if idx is not None:
-                mask |= 1 << idx
-        return mask
+        return self.mask_from_patient_ids(pid for (pid,) in rows)
 
     def query_cohort(
         self,
@@ -865,8 +1006,8 @@ class ClinicalQueryEngine:
                 "design_note": (
                     "Each patient receives a deterministic HMAC-derived non-zero day offset in [-180, +180] "
                     "applied uniformly across all four tables. Exact integer age_at_event_years is computed "
-                    "from unshifted dates prior to shifting, and all day intervals and age checksums are "
-                    "verified against DuckDB."
+                    "from unshifted dates prior to shifting, and all date intervals (including death and stop "
+                    "dates) and age digests are verified via multiset MD5 56-bit checksums in DuckDB."
                 ),
             },
             "bonus_2_privacy_firewall": {
@@ -875,16 +1016,15 @@ class ClinicalQueryEngine:
                     "Motivated by real cohort-discovery systems (i2b2 / TriNetX) and Requirement 4: "
                     "a standalone k>=10 check can be bypassed by subtracting two overlapping clinical queries "
                     "or querying a complement close to the population total. Persisting one global server-side "
-                    "history beside DuckDB prevents header rotation, server restarts, and separate CLI runs "
-                    "from resetting the guard, while pre-registering the headline cohort protects it from "
-                    "being blocked by earlier ad-hoc queries."
+                    "history beside DuckDB prevents header rotation, server restarts, cross-endpoint differencing, "
+                    "and separate CLI runs from resetting the guard."
                 ),
                 "guardrails": [
                     f"Small-cell suppression floor (k >= {self.threshold}, including 0)",
                     f"Complement-to-universe disclosure guard (blocks queries excluding 1..{self.threshold - 1} of N)",
-                    f"Persisted global pairwise differencing & 3-query triangulation guard (blocks differences < {self.threshold})",
-                    "No silent history eviction (fails closed on capacity or state corruption)",
-                    "Headline research cohort pre-registered so earlier queries cannot block it",
+                    f"Full-history global pairwise differencing & 3-query triangulation guard (blocks differences < {self.threshold})",
+                    "Unified disclosure enforcement across Cohort Query, Compare, Catalog, Insights, and Quality Center",
+                    "Fail-closed state/capacity checks run before size checks (zero corrupted-state size oracle)",
                     "Clinical-only query surface with extra='forbid' (no demographic/PII fields accepted)",
                 ],
                 "global_queries_recorded": self.privacy_firewall.recorded_query_count,
@@ -894,12 +1034,17 @@ class ClinicalQueryEngine:
         }
 
     def get_metadata(self) -> dict[str, str]:
-        with self._connect() as con:
-            rows = con.execute("SELECT key, value FROM pipeline_metadata").fetchall()
-        return {k: v for k, v in rows}
+        if self._meta_cache is None:
+            with self._connect() as con:
+                rows = con.execute("SELECT key, value FROM pipeline_metadata").fetchall()
+            self._meta_cache = {k: v for k, v in rows}
+        return dict(self._meta_cache)
 
     def get_audit_summary(self) -> dict[str, Any]:
-        """Return full non-identifying ETL audit report."""
+        """Return full non-identifying ETL audit report (cached per immutable DB instance)."""
+        if self._audit_summary_cache is not None:
+            return self._audit_summary_cache
+
         with self._connect() as con:
             meta = dict(con.execute("SELECT key, value FROM pipeline_metadata").fetchall())
             norm_rows = con.execute(
@@ -919,44 +1064,117 @@ class ClinicalQueryEngine:
             ).fetchall()
             q_samples = con.execute(
                 """
-                SELECT source_table, source_row_num, row_fingerprint, disposition, rule_code, reason, non_pii_context
-                FROM quarantine_log
+                SELECT q.source_table, q.source_row_num, q.row_fingerprint,
+                       q.disposition, q.rule_code, q.reason, q.non_pii_context
+                FROM quarantine_log q
+                JOIN (
+                    SELECT source_table, disposition, rule_code
+                    FROM quarantine_log
+                    GROUP BY source_table, disposition, rule_code
+                    HAVING COUNT(*) >= ?
+                ) safe_rules
+                  ON q.source_table = safe_rules.source_table
+                 AND q.disposition = safe_rules.disposition
+                 AND q.rule_code = safe_rules.rule_code
+                ORDER BY q.source_table, q.row_fingerprint
                 LIMIT 25
-                """
+                """,
+                [self.threshold],
             ).fetchall()
             warnings = con.execute(
                 "SELECT warning_code, table_name, detail FROM data_quality_warnings"
             ).fetchall()
 
-        return {
-            "schema_version": meta.get("schema_version", __version__),
-            "date_shift_enabled": meta.get("date_shift_enabled") == "true",
-            "small_cell_threshold": int(meta.get("small_cell_threshold", str(self.threshold))),
-            "elapsed_seconds": float(meta.get("elapsed_seconds", "0")),
-            "tables": json.loads(meta.get("table_summaries_json", "{}")),
-            "privacy_audit": json.loads(meta.get("privacy_audit_json", "{}")),
-            "date_shift_proof": json.loads(meta.get("date_shift_proof_json", "{}")),
-            "data_quality_score": json.loads(meta.get("data_quality_score_json", "{}")),
-            "normalization_rules": [
-                {
-                    "table_name": r[0],
-                    "rule_name": r[1],
-                    "action": r[2],
-                    "rows_affected": int(r[3]),
-                    "description": r[4],
-                }
-                for r in norm_rows
-            ],
-            "quarantine_summary": [
+        k = self.threshold
+
+        def _suppressed_rule_keys(counts: dict[str, int]) -> set[str]:
+            """Return rule keys requiring primary (< k) or complementary suppression."""
+            small = [name for name, cnt in counts.items() if 0 < cnt < k]
+            if not small:
+                return set()
+            suppressed = set(small)
+            hidden_sum = sum(counts[name] for name in small)
+            if 0 < hidden_sum < k:
+                remaining = sorted(
+                    ((cnt, name) for name, cnt in counts.items() if name not in suppressed and cnt > 0),
+                    key=lambda item: (item[0], item[1]),
+                )
+                for cnt, name in remaining:
+                    suppressed.add(name)
+                    hidden_sum += cnt
+                    if hidden_sum >= k:
+                        break
+            return suppressed
+
+        raw_tables: dict[str, Any] = json.loads(meta.get("table_summaries_json", "{}"))
+        safe_tables: dict[str, Any] = {}
+        for tbl_name, tbl_info in raw_tables.items():
+            entry = dict(tbl_info)
+            q_map = {str(rk): int(rv) for rk, rv in (entry.get("quarantine_by_rule") or {}).items()}
+            q_sup = _suppressed_rule_keys(q_map)
+            entry["quarantine_by_rule"] = {
+                rk: ("suppressed" if rk in q_sup else rv) for rk, rv in q_map.items()
+            }
+            f_map = {str(rk): int(rv) for rk, rv in (entry.get("flagged_by_rule") or {}).items()}
+            f_sup = _suppressed_rule_keys(f_map)
+            entry["flagged_by_rule"] = {
+                rk: ("suppressed" if rk in f_sup else rv) for rk, rv in f_map.items()
+            }
+            miss_map = {str(mk): int(mv) for mk, mv in (entry.get("missing_by_column") or {}).items()}
+            entry["missing_by_column"] = {
+                mk: (None if 0 < mv < k else mv) for mk, mv in miss_map.items()
+            }
+            safe_tables[tbl_name] = entry
+
+        # Apply primary + complementary suppression per (source_table, disposition) in quarantine_summary
+        q_groups: dict[tuple[str, str], dict[str, int]] = {}
+        for r in q_summary:
+            q_groups.setdefault((r[0], r[1]), {})[r[2]] = int(r[4])
+        q_sup_by_group = {grp: _suppressed_rule_keys(cmap) for grp, cmap in q_groups.items()}
+        safe_q_summary = []
+        for r in q_summary:
+            is_sup = r[2] in q_sup_by_group.get((r[0], r[1]), set())
+            safe_q_summary.append(
                 {
                     "source_table": r[0],
                     "disposition": r[1],
                     "rule_code": r[2],
                     "reason": r[3],
-                    "row_count": int(r[4]),
+                    "row_count": None if is_sup else int(r[4]),
+                    "suppressed": is_sup,
                 }
-                for r in q_summary
-            ],
+            )
+
+        # Apply primary + complementary suppression per (table_name, action) in normalization_rules
+        n_groups: dict[tuple[str, str], dict[str, int]] = {}
+        for r in norm_rows:
+            n_groups.setdefault((r[0], r[2]), {})[r[1]] = int(r[3])
+        n_sup_by_group = {grp: _suppressed_rule_keys(cmap) for grp, cmap in n_groups.items()}
+        safe_norm_rules = []
+        for r in norm_rows:
+            is_sup = r[1] in n_sup_by_group.get((r[0], r[2]), set())
+            safe_norm_rules.append(
+                {
+                    "table_name": r[0],
+                    "rule_name": r[1],
+                    "action": r[2],
+                    "rows_affected": None if is_sup else int(r[3]),
+                    "suppressed": is_sup,
+                    "description": r[4],
+                }
+            )
+
+        self._audit_summary_cache = {
+            "schema_version": meta.get("schema_version", __version__),
+            "date_shift_enabled": meta.get("date_shift_enabled") == "true",
+            "small_cell_threshold": int(meta.get("small_cell_threshold", str(self.threshold))),
+            "elapsed_seconds": float(meta.get("elapsed_seconds", "0")),
+            "tables": safe_tables,
+            "privacy_audit": json.loads(meta.get("privacy_audit_json", "{}")),
+            "date_shift_proof": json.loads(meta.get("date_shift_proof_json", "{}")),
+            "data_quality_score": json.loads(meta.get("data_quality_score_json", "{}")),
+            "normalization_rules": safe_norm_rules,
+            "quarantine_summary": safe_q_summary,
             "quarantine_samples_non_pii": [
                 {
                     "source_table": r[0],
@@ -973,67 +1191,95 @@ class ClinicalQueryEngine:
                 {"warning_code": w[0], "table_name": w[1], "detail": w[2]} for w in warnings
             ],
         }
+        return self._audit_summary_cache
 
     def get_catalog(self, limit: int = 25) -> dict[str, Any]:
-        """Return safe aggregate-only lookup catalog (strictly items with >= k distinct patients and complement safe)."""
+        """Return safe aggregate-only lookup catalog checked & registered in the global privacy firewall."""
         n_total = self.universe_size
+        fetch_lim = min(limit * 2, 100)
         with self._connect() as con:
-            diagnoses = con.execute(
+            diag_rows = con.execute(
                 """
-                SELECT snomed_code, ANY_VALUE(description) AS description, COUNT(DISTINCT patient_id) AS n
+                SELECT snomed_code, ANY_VALUE(description) AS description,
+                       LIST(DISTINCT patient_id) AS pids
                 FROM conditions
                 GROUP BY snomed_code
                 HAVING COUNT(DISTINCT patient_id) >= ?
                    AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
-                ORDER BY n DESC
+                ORDER BY COUNT(DISTINCT patient_id) DESC
                 LIMIT ?
                 """,
-                [self.threshold, n_total, n_total, self.threshold, limit],
+                [self.threshold, n_total, n_total, self.threshold, fetch_lim],
             ).fetchall()
-            medications = con.execute(
+            med_rows = con.execute(
                 """
-                SELECT generic_name, COUNT(DISTINCT patient_id) AS n
+                SELECT generic_name, LIST(DISTINCT patient_id) AS pids
                 FROM medications
                 GROUP BY generic_name
                 HAVING COUNT(DISTINCT patient_id) >= ?
                    AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
-                ORDER BY n DESC
+                ORDER BY COUNT(DISTINCT patient_id) DESC
                 LIMIT ?
                 """,
-                [self.threshold, n_total, n_total, self.threshold, limit],
+                [self.threshold, n_total, n_total, self.threshold, fetch_lim],
             ).fetchall()
-            labs = con.execute(
+            lab_rows = con.execute(
                 """
                 SELECT loinc_code, ANY_VALUE(description) AS description,
                        ANY_VALUE(canonical_unit) AS canonical_unit,
-                       COUNT(DISTINCT patient_id) AS n
+                       LIST(DISTINCT patient_id) AS pids
                 FROM observations
                 WHERE value_type = 'numeric' AND canonical_unit IS NOT NULL
                 GROUP BY loinc_code
                 HAVING COUNT(DISTINCT patient_id) >= ?
                    AND (? - COUNT(DISTINCT patient_id) = 0 OR ? - COUNT(DISTINCT patient_id) >= ?)
-                ORDER BY n DESC
+                ORDER BY COUNT(DISTINCT patient_id) DESC
                 LIMIT ?
                 """,
-                [self.threshold, n_total, n_total, self.threshold, limit],
+                [self.threshold, n_total, n_total, self.threshold, fetch_lim],
             ).fetchall()
+
+        all_masks = (
+            [self.mask_from_patient_ids(r[2]) for r in diag_rows]
+            + [self.mask_from_patient_ids(r[1]) for r in med_rows]
+            + [self.mask_from_patient_ids(r[3]) for r in lab_rows]
+        )
+        decisions = self.privacy_firewall.check_and_record_batch(all_masks)
+        pos = 0
+
+        safe_diagnoses: list[dict[str, Any]] = []
+        for r in diag_rows:
+            dec = decisions[pos]
+            pos += 1
+            if dec.allowed and len(safe_diagnoses) < limit:
+                safe_diagnoses.append(
+                    {"snomed_code": r[0], "description": r[1], "patient_count": dec.patient_count}
+                )
+
+        safe_medications: list[dict[str, Any]] = []
+        for r in med_rows:
+            dec = decisions[pos]
+            pos += 1
+            if dec.allowed and len(safe_medications) < limit:
+                safe_medications.append({"generic_name": r[0], "patient_count": dec.patient_count})
+
+        safe_labs: list[dict[str, Any]] = []
+        for r in lab_rows:
+            dec = decisions[pos]
+            pos += 1
+            if dec.allowed and len(safe_labs) < limit:
+                safe_labs.append(
+                    {
+                        "loinc_code": r[0],
+                        "description": r[1],
+                        "canonical_unit": r[2],
+                        "patient_count": dec.patient_count,
+                    }
+                )
 
         return {
             "privacy_threshold": self.threshold,
-            "diagnoses": [
-                {"snomed_code": r[0], "description": r[1], "patient_count": int(r[2])}
-                for r in diagnoses
-            ],
-            "medications": [
-                {"generic_name": r[0], "patient_count": int(r[1])} for r in medications
-            ],
-            "labs": [
-                {
-                    "loinc_code": r[0],
-                    "description": r[1],
-                    "canonical_unit": r[2],
-                    "patient_count": int(r[3]),
-                }
-                for r in labs
-            ],
+            "diagnoses": safe_diagnoses,
+            "medications": safe_medications,
+            "labs": safe_labs,
         }

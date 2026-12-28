@@ -105,15 +105,27 @@ class TestUnitNormalizer:
         bad_val = normalize_observation_unit("4548-4", "-3.0", "%", "numeric")
         assert bad_val.action == "rejected"
         assert bad_val.error_code == "IMPLAUSIBLE_LAB_VALUE"
+        assert bad_val.reason is not None and "-3.0" not in bad_val.reason
 
         bad_type = normalize_observation_unit("4548-4", "6.1", "%", "weird_type")
         assert bad_type.action == "rejected"
         assert bad_type.error_code == "INVALID_OBS_TYPE"
 
     def test_sanitizes_unexpected_raw_unit_text_in_error_reason(self) -> None:
+        from clinical_platform.normalizers.units import sanitize_code_label, sanitize_unit_label
+
         res = normalize_observation_unit("4548-4", "6.5", "999-00-1234", "numeric")
         assert res.action == "rejected"
         assert res.reason is not None and "999-00-1234" not in res.reason and "<redacted>" in res.reason
+
+        name_unit = normalize_observation_unit("4548-4", "6.5", "John Smith", "numeric")
+        assert name_unit.action == "rejected"
+        assert name_unit.reason is not None and "John Smith" not in name_unit.reason and "<redacted>" in name_unit.reason
+
+        assert sanitize_unit_label("John Smith") == "<redacted>"
+        assert sanitize_unit_label("mg/dL") == "mg/dL"
+        assert sanitize_code_label("999-00-1234") == "<redacted>"
+        assert sanitize_code_label("4548-4") == "4548-4"
 
         non_num = normalize_observation_unit("4548-4", "JohnDoeSecret", "%", "numeric")
         assert non_num.action == "rejected"

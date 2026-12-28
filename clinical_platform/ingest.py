@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ class TableSummary:
 
 
 def validate_data_dir(data_dir: Path) -> None:
-    """Verify that data_dir contains all four required CSV files, unique headers, and required columns."""
+    """Verify that data_dir contains all four required CSV files, unique non-blank headers, and required columns."""
     if not data_dir.exists() or not data_dir.is_dir():
         raise FileNotFoundError(f"Data directory does not exist: {data_dir}")
 
@@ -53,7 +54,10 @@ def validate_data_dir(data_dir: Path) -> None:
                 raise ValueError(f"CSV file is empty: {path}")
             seen_cols: set[str] = set()
             duplicates: list[str] = []
-            for col_name in header:
+            for raw_col in header:
+                col_name = raw_col.strip()
+                if not col_name:
+                    raise ValueError(f"{filename} contains a blank column header")
                 if col_name in seen_cols:
                     duplicates.append(col_name)
                 seen_cols.add(col_name)
@@ -65,8 +69,8 @@ def validate_data_dir(data_dir: Path) -> None:
 
 
 def row_digest(row: list[str]) -> bytes:
-    """Compute a 128-bit digest of an exact CSV row for low-memory deduplication."""
-    return hashlib.blake2b("\x1f".join(row).encode("utf-8"), digest_size=16).digest()
+    """Compute a 128-bit digest of a whitespace-trimmed CSV row for low-memory exact deduplication."""
+    return hashlib.blake2b("\x1f".join(cell.strip() for cell in row).encode("utf-8"), digest_size=16).digest()
 
 
 class QuarantineSink:
@@ -134,22 +138,22 @@ class QuarantineSink:
         self._writer.writerow([table, row_num, fingerprint, "FLAGGED_KEPT", rule_code, reason, context])
 
 
+@contextlib.contextmanager
 def iter_deduplicated_rows(
     csv_path: Path,
     table_name: str,
     summaries: dict[str, TableSummary],
     quarantine: QuarantineSink,
-) -> tuple[dict[str, int], Iterator[tuple[int, list[str]]]]:
-    """Open a CSV file and yield non-duplicate rows with exact expected column count."""
-    handle = csv_path.open("r", encoding="utf-8-sig", newline="")
-    reader = csv.reader(handle)
-    header = next(reader)
-    col_index = {name: i for i, name in enumerate(header)}
-    expected_len = len(header)
+) -> Iterator[tuple[dict[str, int], Iterator[tuple[int, list[str]]]]]:
+    """Context manager yielding (col_index, row_iterator) with guaranteed file-handle cleanup."""
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle)
+        header = [c.strip() for c in next(reader)]
+        col_index = {name: i for i, name in enumerate(header)}
+        expected_len = len(header)
 
-    def _gen() -> Iterator[tuple[int, list[str]]]:
-        seen: set[bytes] = set()
-        try:
+        def _gen() -> Iterator[tuple[int, list[str]]]:
+            seen: set[bytes] = set()
             for row_num, row in enumerate(reader, start=2):
                 summaries[table_name].rows_read += 1
                 if len(row) != expected_len:
@@ -173,7 +177,5 @@ def iter_deduplicated_rows(
                     continue
                 seen.add(digest)
                 yield row_num, row
-        finally:
-            handle.close()
 
-    return col_index, _gen()
+        yield col_index, _gen()

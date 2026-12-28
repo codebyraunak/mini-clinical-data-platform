@@ -115,11 +115,11 @@ def test_earlier_queries_cannot_block_headline_research_question(tmp_path: Path)
 def test_query_history_persists_across_server_restart_and_cli_calls(tmp_path: Path) -> None:
     """Global query history survives server restarts and separate CLI invocations without storing PII."""
     data_dir = tmp_path / "persist_csv"
-    tables = _make_base_dataset()
-    # Add an independent non-headline lab (LOINC 2093-3 Cholesterol) on 12 patients:
+    tables = _make_base_dataset(n_patients=60, n_t2d=35)
+    # Add an independent non-headline lab (LOINC 2093-3 Cholesterol) on 12 non-T2D patients (36..47):
     # 11 patients with value 210.0 (> 200), 1 patient with exact 200.0 (>= 200 differs by 1).
-    for i in range(14, 26):
-        val = "210.0" if i < 25 else "200.0"
+    for i in range(36, 48):
+        val = "210.0" if i < 47 else "200.0"
         tables["observations"].append(
             [
                 "2019-06-15T09:00:00Z", f"fixture-patient-{i:04d}", f"enc-chol-{i}",

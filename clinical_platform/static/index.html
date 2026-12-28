@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
 </head>
 <body>
   <header class="site-header">
@@ -39,12 +39,13 @@
   </header>
 
   <main class="shell main-content">
+    <div id="bootstrap-error" class="warning" hidden style="margin-block-end: 1rem;" role="alert"></div>
     <div class="tablist" role="tablist" aria-label="Research console sections">
-      <button type="button" role="tab" id="tab-overview" aria-selected="true" tabindex="0">Overview</button>
-      <button type="button" role="tab" id="tab-research" aria-selected="false" tabindex="-1">Clinical Research</button>
-      <button type="button" role="tab" id="tab-privacy" aria-selected="false" tabindex="-1">Privacy Center</button>
-      <button type="button" role="tab" id="tab-quality" aria-selected="false" tabindex="-1">Data Quality Center</button>
-      <button type="button" role="tab" id="tab-insights" aria-selected="false" tabindex="-1">Research Insights</button>
+      <button type="button" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">Overview</button>
+      <button type="button" role="tab" id="tab-research" aria-controls="panel-research" aria-selected="false" tabindex="-1">Clinical Research</button>
+      <button type="button" role="tab" id="tab-privacy" aria-controls="panel-privacy" aria-selected="false" tabindex="-1">Privacy Center</button>
+      <button type="button" role="tab" id="tab-quality" aria-controls="panel-quality" aria-selected="false" tabindex="-1">Data Quality Center</button>
+      <button type="button" role="tab" id="tab-insights" aria-controls="panel-insights" aria-selected="false" tabindex="-1">Research Insights</button>
     </div>
 
     <div class="panel-stack">
@@ -350,6 +351,6 @@
     </div>
   </main>
 
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v=2" defer></script>
 </body>
 </html>

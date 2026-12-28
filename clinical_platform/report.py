@@ -398,18 +398,67 @@ def build_date_shift_proof(
     ).fetchone()
     shifted_count = int(shifted_row[0]) if shifted_row and shifted_row[0] is not None else 0
 
-    # Real DuckDB verification of birth-date shifts, cross-table day intervals, and pre-shift integer ages
-    birth_sum_row = con.execute(
-        "SELECT COALESCE(SUM(DATEDIFF('day', DATE '1970-01-01', birth_date)), 0) FROM patients"
+    # Order-independent, duplicate-safe multiset MD5 56-bit digest verification across 100% of rows
+    # (immune to opposite-sign +N/-N cancellation; covers birth_date, death_date, start_date, stop_date, obs_date, ages)
+    pat_digest_row = con.execute(
+        """
+        SELECT COALESCE(
+            SUM(
+                CAST(
+                    '0x' || substr(
+                        md5(
+                            patient_id || '|' ||
+                            CAST(DATEDIFF('day', DATE '1970-01-01', birth_date) AS VARCHAR) || '|' ||
+                            COALESCE(CAST(DATEDIFF('day', birth_date, death_date) AS VARCHAR), 'NONE')
+                        ),
+                        1,
+                        14
+                    )
+                    AS HUGEINT
+                )
+            ),
+            0
+        )
+        FROM patients
+        """
     ).fetchone()
-    db_birth_epoch_sum = int(birth_sum_row[0]) if birth_sum_row else 0
-    birth_shift_verified = db_birth_epoch_sum == trackers.expected_shifted_birth_epoch_sum
+    db_patient_digest = int(pat_digest_row[0]) if pat_digest_row and pat_digest_row[0] is not None else 0
+    birth_shift_verified = db_patient_digest == trackers.patient_shift_digest
 
     cond_chk = con.execute(
         """
         SELECT
-            COALESCE(SUM(DATEDIFF('day', p.birth_date, c.start_date)), 0),
-            COALESCE(SUM(c.age_at_start_years), 0)
+            COALESCE(
+                SUM(
+                    CAST(
+                        '0x' || substr(
+                            md5(
+                                c.patient_id || '|' ||
+                                CAST(DATEDIFF('day', p.birth_date, c.start_date) AS VARCHAR) || '|' ||
+                                COALESCE(CAST(DATEDIFF('day', c.start_date, c.stop_date) AS VARCHAR), 'NONE') || '|' ||
+                                c.snomed_code
+                            ),
+                            1,
+                            14
+                        )
+                        AS HUGEINT
+                    )
+                ),
+                0
+            ),
+            COALESCE(
+                SUM(
+                    CAST(
+                        '0x' || substr(
+                            md5(c.patient_id || '|' || CAST(c.age_at_start_years AS VARCHAR) || '|' || c.snomed_code),
+                            1,
+                            14
+                        )
+                        AS HUGEINT
+                    )
+                ),
+                0
+            )
         FROM conditions c
         INNER JOIN patients p ON p.patient_id = c.patient_id
         """
@@ -417,8 +466,37 @@ def build_date_shift_proof(
     med_chk = con.execute(
         """
         SELECT
-            COALESCE(SUM(DATEDIFF('day', p.birth_date, m.start_date)), 0),
-            COALESCE(SUM(m.age_at_start_years), 0)
+            COALESCE(
+                SUM(
+                    CAST(
+                        '0x' || substr(
+                            md5(
+                                m.patient_id || '|' ||
+                                CAST(DATEDIFF('day', p.birth_date, m.start_date) AS VARCHAR) || '|' ||
+                                COALESCE(CAST(DATEDIFF('day', m.start_date, m.stop_date) AS VARCHAR), 'NONE') || '|' ||
+                                m.rxnorm_code
+                            ),
+                            1,
+                            14
+                        )
+                        AS HUGEINT
+                    )
+                ),
+                0
+            ),
+            COALESCE(
+                SUM(
+                    CAST(
+                        '0x' || substr(
+                            md5(m.patient_id || '|' || CAST(m.age_at_start_years AS VARCHAR) || '|' || m.rxnorm_code),
+                            1,
+                            14
+                        )
+                        AS HUGEINT
+                    )
+                ),
+                0
+            )
         FROM medications m
         INNER JOIN patients p ON p.patient_id = m.patient_id
         """
@@ -426,22 +504,50 @@ def build_date_shift_proof(
     obs_chk = con.execute(
         """
         SELECT
-            COALESCE(SUM(DATEDIFF('day', p.birth_date, o.obs_date)), 0),
-            COALESCE(SUM(o.age_at_obs_years), 0)
+            COALESCE(
+                SUM(
+                    CAST(
+                        '0x' || substr(
+                            md5(
+                                o.patient_id || '|' ||
+                                CAST(DATEDIFF('day', p.birth_date, o.obs_date) AS VARCHAR) || '|' ||
+                                o.loinc_code
+                            ),
+                            1,
+                            14
+                        )
+                        AS HUGEINT
+                    )
+                ),
+                0
+            ),
+            COALESCE(
+                SUM(
+                    CAST(
+                        '0x' || substr(
+                            md5(o.patient_id || '|' || CAST(o.age_at_obs_years AS VARCHAR) || '|' || o.loinc_code),
+                            1,
+                            14
+                        )
+                        AS HUGEINT
+                    )
+                ),
+                0
+            )
         FROM observations o
         INNER JOIN patients p ON p.patient_id = o.patient_id
         """
     ).fetchone()
 
     intervals_ok = (
-        int(cond_chk[0]) == trackers.cond_interval_days_sum
-        and int(med_chk[0]) == trackers.med_interval_days_sum
-        and int(obs_chk[0]) == trackers.obs_interval_days_sum
+        int(cond_chk[0]) == trackers.cond_interval_digest
+        and int(med_chk[0]) == trackers.med_interval_digest
+        and int(obs_chk[0]) == trackers.obs_interval_digest
     )
     ages_ok = (
-        int(cond_chk[1]) == trackers.cond_age_sum
-        and int(med_chk[1]) == trackers.med_age_sum
-        and int(obs_chk[1]) == trackers.obs_age_sum
+        int(cond_chk[1]) == trackers.cond_age_digest
+        and int(med_chk[1]) == trackers.med_age_digest
+        and int(obs_chk[1]) == trackers.obs_age_digest
     )
 
     return {
@@ -456,8 +562,10 @@ def build_date_shift_proof(
         "shifted_headline_answer": shifted_count if shifted_count >= SMALL_CELL_THRESHOLD else None,
         "invariance_verified": (unshifted_count == shifted_count) and birth_shift_verified and intervals_ok and ages_ok,
         "birth_date_shift_verified": birth_shift_verified,
+        "death_and_stop_dates_verified": birth_shift_verified and intervals_ok,
         "leap_year_age_preserved": ages_ok,
         "intra_patient_intervals_preserved": intervals_ok,
+        "verification_method": "multiset_md5_56bit_row_digests",
     }
 
 
